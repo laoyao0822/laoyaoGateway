@@ -1,0 +1,688 @@
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use futures_util::{Stream, StreamExt};
+use http_body_util::BodyExt;
+use laoyao_gateway::control::{
+    AdmissionPermit, ControlPlane, InstanceOutcome, LoadGuard, ModelAssets, ModelInfo,
+    ResolvedAdmission, RetryDecision, SelectedInstance,
+};
+use laoyao_gateway::execution::ingress::{build_router, ApiKeyAuth, IngressConfig, IngressState};
+use laoyao_gateway::execution::pipeline::{
+    PipelineConfig, PipelineOrchestrator, TextRunner, TextRunnerConfig,
+};
+use laoyao_gateway::execution::transport::{GrpcInferClient, TransportConfig};
+use laoyao_gateway::protocol::internal::{DeploymentMode, GatewayError, ModelVariant, TokenId};
+use laoyao_proto::infer::v1 as wire;
+use laoyao_proto::infer::v1::request_service_server::{RequestService, RequestServiceServer};
+use laoyao_text::{
+    ByteMockTokenizer, KimiK3Template, ModelLoadOverrides, ModelTextAssets, ParserKind,
+    TokenizerKind,
+};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Notify};
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tonic::{Status, Streaming};
+use tower::ServiceExt;
+
+#[derive(Clone)]
+enum MockBackendBehavior {
+    PrefillHandoff { first_tokens: Vec<i32> },
+    DecodeFinish { chunks: Vec<Vec<i32>> },
+    HoldUntilCancelled { first_tokens: Vec<i32> },
+}
+
+struct RealGrpcMockInfer {
+    behavior: MockBackendBehavior,
+    cancelled: Arc<Mutex<Vec<String>>>,
+    cancel_notify: Arc<Notify>,
+}
+
+#[async_trait]
+impl RequestService for RealGrpcMockInfer {
+    type RunStream =
+        Pin<Box<dyn Stream<Item = Result<wire::RequestEvent, Status>> + Send + 'static>>;
+
+    async fn run(
+        &self,
+        request: tonic::Request<Streaming<wire::RequestCommand>>,
+    ) -> Result<tonic::Response<Self::RunStream>, Status> {
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .next()
+            .await
+            .ok_or_else(|| Status::invalid_argument("missing submit"))??;
+        let submit = match first.command {
+            Some(wire::request_command::Command::Submit(s)) => s,
+            _ => return Err(Status::invalid_argument("first frame must be submit")),
+        };
+
+        let req_id = submit.request_id.clone();
+        let (tx, rx) = mpsc::channel(16);
+        let behavior = self.behavior.clone();
+        let cancelled = self.cancelled.clone();
+        let cancel_notify = self.cancel_notify.clone();
+
+        tokio::spawn(async move {
+            match behavior {
+                MockBackendBehavior::PrefillHandoff { first_tokens } => {
+                    let _ = tx
+                        .send(Ok(wire::RequestEvent {
+                            request_id: req_id,
+                            new_token_ids: first_tokens,
+                            completion: Some(wire::request_event::Completion::HandoffComplete(
+                                wire::HandoffComplete {},
+                            )),
+                        }))
+                        .await;
+                }
+                MockBackendBehavior::DecodeFinish { chunks } => {
+                    let last = chunks.len().saturating_sub(1);
+                    for (idx, toks) in chunks.into_iter().enumerate() {
+                        let completion = if idx == last {
+                            Some(wire::request_event::Completion::FinishReason(
+                                wire::FinishReason::FinishEos as i32,
+                            ))
+                        } else {
+                            None
+                        };
+                        let _ = tx
+                            .send(Ok(wire::RequestEvent {
+                                request_id: req_id.clone(),
+                                new_token_ids: toks,
+                                completion,
+                            }))
+                            .await;
+                    }
+                }
+                MockBackendBehavior::HoldUntilCancelled { first_tokens } => {
+                    let _ = tx
+                        .send(Ok(wire::RequestEvent {
+                            request_id: req_id.clone(),
+                            new_token_ids: first_tokens,
+                            completion: None,
+                        }))
+                        .await;
+                    loop {
+                        match inbound.next().await {
+                            Some(Ok(cmd)) => {
+                                if let Some(wire::request_command::Command::Cancel(c)) = cmd.command
+                                {
+                                    cancelled.lock().unwrap().push(c.request_id);
+                                    cancel_notify.notify_waiters();
+                                    break;
+                                }
+                            }
+                            None | Some(Err(_)) => {
+                                // Stream closed by client disconnect
+                                cancelled.lock().unwrap().push(req_id);
+                                cancel_notify.notify_waiters();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(tonic::Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+async fn spawn_grpc_mock(
+    behavior: MockBackendBehavior,
+) -> (String, Arc<Mutex<Vec<String>>>, Arc<Notify>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let cancelled = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(Notify::new());
+    let svc = RealGrpcMockInfer {
+        behavior,
+        cancelled: cancelled.clone(),
+        cancel_notify: notify.clone(),
+    };
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(RequestServiceServer::new(svc))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+    (addr, cancelled, notify)
+}
+
+struct E2eControl {
+    mode: DeploymentMode,
+    prefill_addr: String,
+    decode_addr: String,
+    assets: Arc<ModelAssets>,
+    ready: Arc<AtomicBool>,
+    active_permits: Arc<AtomicUsize>,
+    active_loads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ControlPlane for E2eControl {
+    async fn admit_and_resolve_variant(
+        &self,
+        logical_model: &str,
+        explicit_version: Option<&str>,
+        _session_id: Option<&str>,
+    ) -> Result<ResolvedAdmission, GatewayError> {
+        if logical_model != "kimi-k3.1-pro" {
+            return Err(GatewayError::ModelNotFound(logical_model.into()));
+        }
+        self.active_permits.fetch_add(1, Ordering::SeqCst);
+        let permits = self.active_permits.clone();
+        Ok(ResolvedAdmission {
+            variant: ModelVariant {
+                model_id: logical_model.into(),
+                weight_version: explicit_version.unwrap_or("v1").into(),
+                kv_compat_id: "k31-v1".into(),
+            },
+            mode: self.mode,
+            assets: self.assets.clone(),
+            permit: AdmissionPermit::new(move || {
+                permits.fetch_sub(1, Ordering::SeqCst);
+            }),
+        })
+    }
+
+    async fn resolve_assets_for_tokenize(
+        &self,
+        logical_model: &str,
+        explicit_version: Option<&str>,
+    ) -> Result<(ModelVariant, Arc<ModelAssets>), GatewayError> {
+        if logical_model != "kimi-k3.1-pro" {
+            return Err(GatewayError::ModelNotFound(logical_model.into()));
+        }
+        Ok((
+            ModelVariant {
+                model_id: logical_model.into(),
+                weight_version: explicit_version.unwrap_or("v1").into(),
+                kv_compat_id: "k31-v1".into(),
+            },
+            self.assets.clone(),
+        ))
+    }
+
+    async fn select_prefill(
+        &self,
+        _variant: &ModelVariant,
+        _session_id: Option<&str>,
+        _prefix_tokens: &[TokenId],
+        _excluded: &[String],
+    ) -> Result<SelectedInstance, GatewayError> {
+        self.active_loads.fetch_add(1, Ordering::SeqCst);
+        let loads = self.active_loads.clone();
+        Ok(SelectedInstance {
+            instance_id: "prefill-0".into(),
+            grpc_addr: self.prefill_addr.clone(),
+            load_guard: LoadGuard::new(move || {
+                loads.fetch_sub(1, Ordering::SeqCst);
+            }),
+        })
+    }
+
+    async fn select_decode(
+        &self,
+        _variant: &ModelVariant,
+        _ctx_len: usize,
+        _excluded: &[String],
+    ) -> Result<SelectedInstance, GatewayError> {
+        self.active_loads.fetch_add(1, Ordering::SeqCst);
+        let loads = self.active_loads.clone();
+        Ok(SelectedInstance {
+            instance_id: "decode-0".into(),
+            grpc_addr: self.decode_addr.clone(),
+            load_guard: LoadGuard::new(move || {
+                loads.fetch_sub(1, Ordering::SeqCst);
+            }),
+        })
+    }
+
+    fn report_outcome(&self, _instance_id: &str, _outcome: InstanceOutcome) -> RetryDecision {
+        RetryDecision::Stop
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    fn list_available_models(&self) -> Vec<ModelInfo> {
+        vec![ModelInfo {
+            id: "kimi-k3.1-pro".into(),
+            created: 1700000000,
+        }]
+    }
+}
+
+fn load_test_assets() -> Arc<ModelAssets> {
+    let real_dir = Path::new("/root/learn/models/Kimi-K3.1-Pro");
+    if real_dir.is_dir() {
+        let text = Arc::new(
+            ModelTextAssets::from_dir(real_dir, &ModelLoadOverrides::default())
+                .expect("load real Kimi-K3.1-Pro"),
+        );
+        return Arc::new(ModelAssets::new(text));
+    }
+    let text = Arc::new(ModelTextAssets {
+        model_type: "kimi_k31".into(),
+        tokenizer_kind: TokenizerKind::Tiktoken,
+        tokenizer: Arc::new(ByteMockTokenizer::new()),
+        template: Arc::new(KimiK3Template),
+        parser_kind: ParserKind::KimiK3,
+        eos_token_ids: vec![163586],
+        max_context_tokens: 8192,
+        thinking_enabled: true,
+    });
+    Arc::new(ModelAssets::new(text))
+}
+
+#[tokio::test]
+async fn e2e_auth_probes_tokenize_and_pd_chat_stream_and_non_stream() {
+    let assets = load_test_assets();
+    let p_tokens = assets
+        .text
+        .tokenizer
+        .encode("思考一下<|close|>think<|sep|>", true)
+        .unwrap();
+    let d_chunk1 = assets
+        .text
+        .tokenizer
+        .encode("<|open|>response<|sep|>你好", true)
+        .unwrap();
+    let d_chunk2 = assets
+        .text
+        .tokenizer
+        .encode(
+            "！<|close|>response<|sep|><|open|>tools<|sep|>\
+             <|open|>call tool=\"get_weather\" index=\"1\"<|sep|>\
+             <|open|>argument key=\"city\" type=\"string\"<|sep|>Beijing<|close|>argument<|sep|>\
+             <|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+            true,
+        )
+        .unwrap();
+
+    let (p_addr, _, _) = spawn_grpc_mock(MockBackendBehavior::PrefillHandoff {
+        first_tokens: p_tokens,
+    })
+    .await;
+    let (d_addr, _, _) = spawn_grpc_mock(MockBackendBehavior::DecodeFinish {
+        chunks: vec![d_chunk1, d_chunk2],
+    })
+    .await;
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let control = Arc::new(E2eControl {
+        mode: DeploymentMode::Disaggregated,
+        prefill_addr: p_addr,
+        decode_addr: d_addr,
+        assets,
+        ready: ready.clone(),
+        active_permits: Arc::new(AtomicUsize::new(0)),
+        active_loads: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let client = Arc::new(GrpcInferClient::new(TransportConfig::default()));
+    let runner = Arc::new(TextRunner::new(TextRunnerConfig::default()).unwrap());
+    let orch = Arc::new(PipelineOrchestrator::new(
+        control.clone(),
+        client,
+        runner,
+        PipelineConfig::default(),
+    ));
+
+    let app = build_router(Arc::new(IngressState {
+        orchestrator: orch,
+        auth: Arc::new(ApiKeyAuth::from_keys(vec!["sk-laoyao-secret".into()])),
+        config: IngressConfig::default(),
+    }));
+
+    // 1. Ops endpoints are unauthenticated; /ready reflects control readiness.
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/ready").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    ready.store(true, Ordering::SeqCst);
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/ready").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 2. Missing/invalid API key rejected with 401.
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Valid API key gets /v1/models and /v1/tokenize.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/models")
+                .header("Authorization", "Bearer sk-laoyao-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["data"][0]["id"], "kimi-k3.1-pro");
+
+    let tok_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/tokenize")
+                .header("Authorization", "Bearer sk-laoyao-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "messages": [{"role": "user", "content": "你好"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok_json: Value =
+        serde_json::from_slice(&tok_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(tok_json["count"].as_u64().unwrap() > 0);
+
+    // 4. Non-streaming P->D chat completion parses Kimi K3 reasoning + content + tool_calls!
+    let chat_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Authorization", "Bearer sk-laoyao-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "messages": [{"role": "user", "content": "北京天气"}],
+                        "stream": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+    let chat_json: Value =
+        serde_json::from_slice(&chat_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        chat_json["choices"][0]["message"]["reasoning_content"],
+        "思考一下"
+    );
+    assert_eq!(chat_json["choices"][0]["message"]["content"], "你好！");
+    assert_eq!(
+        chat_json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "get_weather"
+    );
+    let parsed_args: Value = serde_json::from_str(
+        chat_json["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed_args, json!({"city": "Beijing"}));
+    assert_eq!(chat_json["choices"][0]["finish_reason"], "tool_calls");
+
+    // 5. Streaming SSE P->D chat completion emits SSE chunks + usage + [DONE].
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Authorization", "Bearer sk-laoyao-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "messages": [{"role": "user", "content": "北京天气"}],
+                        "stream": true,
+                        "stream_options": {"include_usage": true}
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8(
+        sse_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sse_text.contains("\"reasoning_content\":\"思考一下\""));
+    assert!(sse_text.contains("\"content\":\"你好\""));
+    assert!(sse_text.contains("\"name\":\"get_weather\""));
+    assert!(sse_text.contains("\"usage\":{"));
+    assert!(sse_text.contains("data: [DONE]"));
+
+    assert_eq!(control.active_permits.load(Ordering::SeqCst), 0);
+    assert_eq!(control.active_loads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn e2e_text_completions_bypass_chat_xtml_parser() {
+    let assets = load_test_assets();
+    let plain_tokens = assets
+        .text
+        .tokenizer
+        .encode("42 is the answer", false)
+        .unwrap();
+
+    let (infer_addr, _, _) = spawn_grpc_mock(MockBackendBehavior::DecodeFinish {
+        chunks: vec![plain_tokens],
+    })
+    .await;
+
+    let control = Arc::new(E2eControl {
+        mode: DeploymentMode::Unified,
+        prefill_addr: infer_addr.clone(),
+        decode_addr: infer_addr,
+        assets,
+        ready: Arc::new(AtomicBool::new(true)),
+        active_permits: Arc::new(AtomicUsize::new(0)),
+        active_loads: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let client = Arc::new(GrpcInferClient::new(TransportConfig::default()));
+    let runner = Arc::new(TextRunner::new(TextRunnerConfig::default()).unwrap());
+    let orch = Arc::new(PipelineOrchestrator::new(
+        control.clone(),
+        client,
+        runner,
+        PipelineConfig::default(),
+    ));
+
+    let app = build_router(Arc::new(IngressState {
+        orchestrator: orch,
+        auth: Arc::new(ApiKeyAuth::disabled()),
+        config: IngressConfig::default(),
+    }));
+
+    // Non-streaming /v1/completions on Kimi-K3.1-Pro must emit plain text directly.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "prompt": "What is 6*7?",
+                        "stream": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["choices"][0]["text"], "42 is the answer");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+
+    // Streaming /v1/completions SSE also emits plain text cleanly.
+    let sse_resp = app
+        .oneshot(
+            Request::post("/v1/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "prompt": "What is 6*7?",
+                        "stream": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8(
+        sse_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sse_text.contains("\"text\":\"42 is the answer\""));
+    assert!(sse_text.contains("data: [DONE]"));
+
+    assert_eq!(control.active_permits.load(Ordering::SeqCst), 0);
+    assert_eq!(control.active_loads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn e2e_real_tcp_client_disconnect_propagates_cancel_to_grpc_backend() {
+    let assets = load_test_assets();
+    let first_tokens = assets
+        .text
+        .tokenizer
+        .encode("<|close|>think<|sep|><|open|>response<|sep|>streaming...", true)
+        .unwrap();
+
+    let (infer_addr, cancelled, cancel_notify) = spawn_grpc_mock(
+        MockBackendBehavior::HoldUntilCancelled { first_tokens },
+    )
+    .await;
+
+    let control = Arc::new(E2eControl {
+        mode: DeploymentMode::Unified,
+        prefill_addr: infer_addr.clone(),
+        decode_addr: infer_addr,
+        assets,
+        ready: Arc::new(AtomicBool::new(true)),
+        active_permits: Arc::new(AtomicUsize::new(0)),
+        active_loads: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let client = Arc::new(GrpcInferClient::new(TransportConfig::default()));
+    let runner = Arc::new(TextRunner::new(TextRunnerConfig::default()).unwrap());
+    let orch = Arc::new(PipelineOrchestrator::new(
+        control.clone(),
+        client,
+        runner,
+        PipelineConfig::default(),
+    ));
+
+    let app = build_router(Arc::new(IngressState {
+        orchestrator: orch,
+        auth: Arc::new(ApiKeyAuth::disabled()),
+        config: IngressConfig::default(),
+    }));
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app).await;
+    });
+
+    // Connect with a raw TCP socket, read the first SSE chunk, then abruptly drop the TCP socket.
+    {
+        let mut sock = TcpStream::connect(http_addr).await.unwrap();
+        let payload = json!({
+            "model": "kimi-k3.1-pro",
+            "messages": [{"role": "user", "content": "count forever"}],
+            "stream": true
+        })
+        .to_string();
+        let raw_http = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        sock.write_all(raw_http.as_bytes()).await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let mut received = String::new();
+        while !received.contains("streaming...") {
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "expected SSE chunk before closing");
+            received.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        // Drop `sock` immediately — simulates client closing browser tab mid-stream!
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), cancel_notify.notified())
+        .await
+        .expect("backend gRPC server must receive CancelRequest after TCP disconnect");
+    assert_eq!(cancelled.lock().unwrap().len(), 1);
+
+    // Give spawned task a brief tick to finish dropping guards.
+    for _ in 0..20 {
+        if control.active_permits.load(Ordering::SeqCst) == 0
+            && control.active_loads.load(Ordering::SeqCst) == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(control.active_permits.load(Ordering::SeqCst), 0);
+    assert_eq!(control.active_loads.load(Ordering::SeqCst), 0);
+}

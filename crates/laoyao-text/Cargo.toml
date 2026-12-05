@@ -1,0 +1,14 @@
+[package]
+name = "laoyao-text"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+base64.workspace = true
+minijinja.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tiktoken-rs.workspace = true
+tokenizers.workspace = true

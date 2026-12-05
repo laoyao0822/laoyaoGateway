@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package laoyao.infer.v1;
+
+service RequestService {
+  // 一条流绑定本实例的一次请求。首条命令提交请求，随后可以取消。
+  rpc Run(stream RequestCommand) returns (stream RequestEvent);
+}
+
+enum Stage {
+  STAGE_PREFILL = 0;
+  STAGE_DECODE = 1;
+}
+
+message SubmitRequest {
+  string request_id = 1;
+  repeated int32 prompt_token_ids = 2;
+  uint64 max_new_tokens = 3;
+  repeated int32 eos_token_ids = 4;
+  Stage entry_stage = 5;
+}
+
+message CancelRequest {
+  string request_id = 1;
+}
+
+message RequestCommand {
+  oneof command {
+    SubmitRequest submit = 1;
+    CancelRequest cancel = 2;
+  }
+}
+
+enum FinishReason {
+  FINISH_UNSPECIFIED = 0;
+  FINISH_EOS = 1;
+  FINISH_LENGTH = 2;
+  FINISH_CANCELLED = 3;
+  FINISH_ERROR = 4;
+}
+
+message HandoffComplete {}
+
+message RequestEvent {
+  string request_id = 1;
+  repeated int32 new_token_ids = 2;
+  oneof completion {
+    FinishReason finish_reason = 3;
+    // Prefill 交接成功，本实例的流结束，Gateway 继续维护客户端请求。
+    HandoffComplete handoff_complete = 4;
+  }
+}
