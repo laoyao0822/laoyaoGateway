@@ -70,5 +70,27 @@
 - **数据层 / 状态层（State / Data）**：集群全部共享状态与并发安全的唯一底座（多版本拓扑快照、一致性哈希环、KV Prefix 状态视图、各实例负载软状态与熔断状态、模型文本资产缓存），向上提供清晰的读写接口。
 - **旁路后台线程（Background Workers）**：承担所有异步同步与旁路发布（`etcd` Watch 同步、`laoyaoInfer` 旁路负载拉取、定时探测清理、Prometheus Metrics 与结构化日志），单向与数据层交互，绝不阻塞请求主路径。
 
+## 目录骨架
+
+```text
+laoyaoGateway/
+├── doc/
+│   └── design/                  # 各层详细设计文档
+├── config/                      # 配置示例（本地静态 / 生产 etcd）
+├── proto/                       # gRPC 协议定义
+└── crates/
+    ├── laoyao-proto/            # 协议代码生成 Crate
+    ├── laoyao-text/             # 文本与流式解析内核 Crate（模板、分词、增量解码、Reasoning/Tool 解析）
+    └── laoyao-gateway/          # 网关主程序 Crate
+        └── src/
+            ├── config/          # 统一配置加载与校验
+            ├── protocol/        # 对外协议与内部领域模型
+            ├── state/           # 【数据层】集群快照、实例负载软状态、路由索引、模型资产缓存
+            ├── control/         # 【控制层】准入流控、版本分流、P/D 负载均衡、熔断重试、生命周期门控
+            ├── execution/       # 【执行层】单请求固定流水线
+            └── workers/         # 【旁路线程】etcd 发现、Infer 负载拉取、定时维护、旁路可观测
+```
+
+
 
 
