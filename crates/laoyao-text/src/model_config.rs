@@ -28,7 +28,7 @@ pub struct AddedTokenInfo {
 }
 
 /// Optional explicit overrides supplied by gateway/cluster config on top of model dir files.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Deserialize, serde::Serialize)]
 pub struct ModelLoadOverrides {
     pub parser_kind: Option<ParserKind>,
     pub chat_template: Option<String>,
