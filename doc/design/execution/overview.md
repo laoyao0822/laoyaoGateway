@@ -56,7 +56,7 @@ flowchart TD
 | 调用接口 | 语义 |
 | --- | --- |
 | `control::admit_and_resolve_variant(req_meta)` | 校验准入并锁定 `ModelVariant(model, weight_version)`，返回 `AdmissionPermit` 与只读模型资产引用 |
-| `control::select_prefill(variant, session_id, prefix_tokens, excluded)` | 选定健康 Prefill（或 Hybrid）实例并返回带 `LoadGuard`（及可选 `RemoteKvHint`）的目标句柄 |
+| `control::select_prefill(logical_model, variant, session_id, prefix_tokens, excluded)` | 选定健康 Prefill（或 Hybrid）实例并返回带 `LoadGuard`（及可选 `RemoteKvHint`）的目标句柄 |
 | `control::select_decode(variant, ctx_len, excluded)` | 在同一 `ModelVariant` 内选定健康 Decode 实例并返回带 `LoadGuard` 的目标句柄 |
 | `control::report_outcome(instance_id, outcome)` | 上报请求成功、可重试故障或取消，驱动熔断与重试决策 |
 | `control::is_ready()` / `list_available_models()` | 支撑 `/ready` 探针与 `/v1/models` 动态查询 |

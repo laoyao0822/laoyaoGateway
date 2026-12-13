@@ -53,7 +53,7 @@ flowchart TD
 
 对齐 `laoyaoInfer` 协议 [request_service.proto](../../../../laoyaoInfer/csrc/scheduler/request/request_io/server/request_service.proto)：
 
-1. **Prefill 阶段**：以 `(variant, session_id, prefix_tokens, excluded)` 向 `control/` 选定 Prefill 实例（持有 `LoadGuard_P`），以 `STAGE_PREFILL` 提交 `request_id`、`prompt_token_ids`、`SamplingParams` 及可选 `RemoteKVHint(MODE_PREFIX_PULL)`。
+1. **Prefill 阶段**：以 `(logical_model, variant, session_id, prefix_tokens, excluded)` 向 `control/` 选定 Prefill 实例（持有 `LoadGuard_P`），以 `STAGE_PREFILL` 提交 `request_id`、`prompt_token_ids`、`SamplingParams` 及可选 `RemoteKVHint(MODE_PREFIX_PULL)`。
 2. **首 token 与交接完成**：若 P 回包携带首 token，立刻经出口流式状态机推给客户端并置 `first_token_sent = true`。收到 `handoff_complete(source_address, export_id)` 后关闭 P 流、释放 `LoadGuard_P`，并向 `control/` 上报 P 成功。
 3. **Decode 阶段**：以 `(variant, ctx_len, excluded)` 向 `control/` 在**同一 `ModelVariant`** 内选定健康 Decode 实例（持有 `LoadGuard_D`），使用**相同的 `request_id`** 携带 `RemoteKVHint(MODE_REQUEST_HANDOFF)` 与 `SamplingParams` 提交 `STAGE_DECODE`。
 4. **持续生成与收尾**：持续消费 D 返回的增量 `new_token_ids`，直至收到 `FinishReason` 后发送 `Usage` 与 `Finish`，所有自动回收凭证随作用域结束归还计数。

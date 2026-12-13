@@ -32,7 +32,7 @@ flowchart LR
 | 规格对象 | 关键字段 | 语义说明 |
 | --- | --- | --- |
 | `LogicalModelSpec` | `logical_model`, `default_variant`, `weights: Vec<(ModelVariant, u32)>`, `allow_explicit_version`, `asset_spec`, `created` | 描述逻辑模型的灰度权重与版本路由规则 |
-| `InstanceSpec` | `instance_id`, `grpc_addr`, `metrics_addr`, `role(Prefill/Decode/Hybrid)`, `variant`, `status(Starting/Serving/Draining)`, `weight`, `kv_page_size` | 单个 `laoyaoInfer` 实例注册信息 |
+| `InstanceSpec` | `instance_id`, `grpc_addr`, `metrics_addr`, `transfer_addr: Option<String>`, `role(Prefill/Decode/Hybrid)`, `variant`, `status(Starting/Serving/Draining)`, `weight`, `kv_page_size` | 单个 `laoyaoInfer` 实例注册信息（`transfer_addr` 可选，供跨节点 KV 拉取使用） |
 | `PeerGatewaySpec` | `node_id`, `sync_grpc_addr`, `lifecycle`, `started_at_ms` | 集群内其他在线 Gateway 节点（供 `peer_sync` 与动态配额分摊） |
 
 ### 读侧不可变快照（`snapshot.rs`）
