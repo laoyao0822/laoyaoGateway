@@ -146,6 +146,7 @@ impl TopologyStore {
                 instance_id: spec.instance_id.clone(),
                 grpc_addr: spec.grpc_addr.clone(),
                 metrics_addr: spec.metrics_addr.clone(),
+                transfer_addr: spec.transfer_addr.clone(),
                 role: spec.role,
                 variant: spec.variant.clone(),
                 status: spec.status,
@@ -213,16 +214,22 @@ impl TopologyStore {
 
         let mut models = HashMap::new();
         for (name, route) in &draft.routes {
+            // Keep weight-0 variants whose assets loaded so dark-launch `x-model-version`
+            // and in-flight session version pinning continue working cleanly.
             let valid_weights: Vec<(ModelVariant, u32)> = route
                 .weighted_variants
                 .iter()
-                .filter(|(v, w)| *w > 0 && variants.contains_key(v))
+                .filter(|(v, _)| variants.contains_key(v))
                 .cloned()
                 .collect();
             let resolved_default = if variants.contains_key(&route.default_variant) {
                 Some(route.default_variant.clone())
             } else {
-                valid_weights.first().map(|(v, _)| v.clone())
+                valid_weights
+                    .iter()
+                    .find(|(_, w)| *w > 0)
+                    .or_else(|| valid_weights.first())
+                    .map(|(v, _)| v.clone())
             };
             if let Some(default_variant) = resolved_default {
                 models.insert(

@@ -57,6 +57,7 @@ fn make_instance(
         instance_id: id.into(),
         grpc_addr: addr.into(),
         metrics_addr: Some(format!("{addr}/metrics")),
+        transfer_addr: None,
         role,
         variant: v,
         status,

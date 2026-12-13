@@ -21,6 +21,8 @@ pub struct InstanceSpec {
     pub instance_id: String,
     pub grpc_addr: String,
     pub metrics_addr: Option<String>,
+    #[serde(default)]
+    pub transfer_addr: Option<String>,
     pub role: InstanceRole,
     pub variant: ModelVariant,
     pub status: InstanceStatus,

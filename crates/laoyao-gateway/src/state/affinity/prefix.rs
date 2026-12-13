@@ -196,21 +196,30 @@ impl PrefixIndex {
             .clone()
     }
 
-    /// Deepest-first match returning `instance_id -> estimated matched prefix token count`.
-    pub fn match_prefix_depths(
+    pub fn checkpoints_for(
         &self,
         variant: &ModelVariant,
         tokens: &[TokenId],
+    ) -> Vec<PrefixCheckpoint> {
+        compute_prefix_checkpoints(variant, tokens, &self.config)
+    }
+
+    /// Deepest-first match using precomputed checkpoints, returning `instance_id -> matched tokens`.
+    pub fn match_checkpoints(
+        &self,
+        variant: &ModelVariant,
+        checkpoints: &[PrefixCheckpoint],
         now_mono_ms: u64,
     ) -> HashMap<String, usize> {
         let Some(bucket) = self.get_bucket(variant) else {
             return HashMap::new();
         };
-        let checkpoints = compute_prefix_checkpoints(variant, tokens, &self.config);
         let mut matched: HashMap<String, usize> = HashMap::new();
 
         for cp in checkpoints.iter().rev() {
-            let shard = bucket.shards[VariantPrefixBucket::shard_idx(cp.block_hash)].read().unwrap();
+            let shard = bucket.shards[VariantPrefixBucket::shard_idx(cp.block_hash)]
+                .read()
+                .unwrap();
             if let Some(hits) = shard.get(&cp.block_hash) {
                 for hit in hits {
                     if now_mono_ms < hit.expires_at_mono_ms {
@@ -222,15 +231,25 @@ impl PrefixIndex {
         matched
     }
 
-    /// Record local Prefill prefix placement and enqueue 1 compact peer sync record.
-    pub fn record_local(
+    /// Deepest-first match returning `instance_id -> estimated matched prefix token count`.
+    pub fn match_prefix_depths(
         &self,
         variant: &ModelVariant,
         tokens: &[TokenId],
+        now_mono_ms: u64,
+    ) -> HashMap<String, usize> {
+        let checkpoints = self.checkpoints_for(variant, tokens);
+        self.match_checkpoints(variant, &checkpoints, now_mono_ms)
+    }
+
+    /// Record local Prefill placement using precomputed checkpoints (avoids re-hashing long prompts).
+    pub fn record_checkpoints(
+        &self,
+        variant: &ModelVariant,
+        checkpoints: &[PrefixCheckpoint],
         instance_id: &str,
         clock: ClockSnapshot,
     ) {
-        let checkpoints = compute_prefix_checkpoints(variant, tokens, &self.config);
         if checkpoints.is_empty() {
             return;
         }
@@ -247,9 +266,22 @@ impl PrefixIndex {
             clock.mono_ms,
         );
 
-        if let Some(rec) = Self::make_record(variant, instance_id, hashes, stamp, self.config.ttl_ms) {
+        if let Some(rec) = Self::make_record(variant, instance_id, hashes, stamp, self.config.ttl_ms)
+        {
             self.outbound.push(rec);
         }
+    }
+
+    /// Record local Prefill prefix placement and enqueue 1 compact peer sync record.
+    pub fn record_local(
+        &self,
+        variant: &ModelVariant,
+        tokens: &[TokenId],
+        instance_id: &str,
+        clock: ClockSnapshot,
+    ) {
+        let checkpoints = self.checkpoints_for(variant, tokens);
+        self.record_checkpoints(variant, &checkpoints, instance_id, clock);
     }
 
     /// Explicit eviction hook reserved for future `laoyaoInfer` `BlockEvicted` event streams.

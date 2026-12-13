@@ -395,6 +395,7 @@ async fn run_attempt(
     let mut prefill = env
         .control
         .select_prefill(
+            &env.req.logical_model,
             &ctx.variant,
             env.req.session_id.as_deref(),
             ctx.prompt_token_ids.as_slice(),
@@ -670,6 +671,7 @@ mod tests {
 
         async fn select_prefill(
             &self,
+            _logical_model: &str,
             _variant: &ModelVariant,
             _session_id: Option<&str>,
             _prefix_tokens: &[TokenId],

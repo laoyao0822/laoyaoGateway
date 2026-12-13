@@ -1,11 +1,24 @@
+pub mod admission;
+pub mod resilience;
+pub mod routing;
+pub mod strategy;
+
+use std::cell::Cell;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use laoyao_text::ModelTextAssets;
 
+use crate::control::admission::{AdmissionConfig, AdmissionController};
+use crate::control::resilience::{ResilienceConfig, ResilienceController};
+use crate::control::routing::{RoutingConfig, RoutingEngine};
+use crate::control::strategy::{build_routing_engine, StrategyConfig};
 use crate::protocol::internal::{
     DeploymentMode, GatewayError, ModelVariant, RemoteKvHint, TokenId,
 };
+use crate::state::GatewayState;
 
 struct DropGuard(Option<Box<dyn FnOnce() + Send>>);
 
@@ -96,7 +109,7 @@ pub enum RetryDecision {
     Stop,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelInfo {
     pub id: String,
     pub created: u64,
@@ -120,6 +133,7 @@ pub trait ControlPlane: Send + Sync {
 
     async fn select_prefill(
         &self,
+        logical_model: &str,
         variant: &ModelVariant,
         session_id: Option<&str>,
         prefix_tokens: &[TokenId],
@@ -138,4 +152,131 @@ pub trait ControlPlane: Send + Sync {
     fn is_ready(&self) -> bool;
 
     fn list_available_models(&self) -> Vec<ModelInfo>;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ControlConfig {
+    pub admission: AdmissionConfig,
+    pub routing: RoutingConfig,
+    pub strategy: StrategyConfig,
+    pub resilience: ResilienceConfig,
+}
+
+/// Production `ControlPlane` facade wiring admission, routing/strategies, and resilience over `GatewayState`.
+pub struct GatewayControlPlane {
+    state: Arc<GatewayState>,
+    admission: AdmissionController,
+    routing: RoutingEngine,
+    resilience: ResilienceController,
+}
+
+impl GatewayControlPlane {
+    pub fn new(state: Arc<GatewayState>, config: ControlConfig) -> Self {
+        let routing = build_routing_engine(&config.routing, &config.strategy);
+        Self::with_routing_engine(state, config, routing)
+    }
+
+    pub fn with_routing_engine(
+        state: Arc<GatewayState>,
+        config: ControlConfig,
+        routing: RoutingEngine,
+    ) -> Self {
+        Self {
+            state,
+            admission: AdmissionController::new(config.admission),
+            routing,
+            resilience: ResilienceController::new(config.resilience),
+        }
+    }
+
+    pub fn state(&self) -> &Arc<GatewayState> {
+        &self.state
+    }
+}
+
+#[async_trait]
+impl ControlPlane for GatewayControlPlane {
+    async fn admit_and_resolve_variant(
+        &self,
+        logical_model: &str,
+        explicit_version: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<ResolvedAdmission, GatewayError> {
+        self.admission.admit_and_resolve_variant(
+            &self.state,
+            logical_model,
+            explicit_version,
+            session_id,
+        )
+    }
+
+    async fn resolve_assets_for_tokenize(
+        &self,
+        logical_model: &str,
+        explicit_version: Option<&str>,
+    ) -> Result<(ModelVariant, Arc<ModelAssets>), GatewayError> {
+        self.admission
+            .resolve_assets_for_tokenize(&self.state, logical_model, explicit_version)
+    }
+
+    async fn select_prefill(
+        &self,
+        logical_model: &str,
+        variant: &ModelVariant,
+        session_id: Option<&str>,
+        prefix_tokens: &[TokenId],
+        excluded: &[String],
+    ) -> Result<SelectedInstance, GatewayError> {
+        self.routing.select_prefill(
+            &self.state,
+            logical_model,
+            variant,
+            session_id,
+            prefix_tokens,
+            excluded,
+        )
+    }
+
+    async fn select_decode(
+        &self,
+        variant: &ModelVariant,
+        ctx_len: usize,
+        excluded: &[String],
+    ) -> Result<SelectedInstance, GatewayError> {
+        self.routing
+            .select_decode(&self.state, variant, ctx_len, excluded)
+    }
+
+    fn report_outcome(&self, instance_id: &str, outcome: InstanceOutcome) -> RetryDecision {
+        self.resilience
+            .report_outcome(&self.state, instance_id, outcome)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.admission.is_ready(&self.state)
+    }
+
+    fn list_available_models(&self) -> Vec<ModelInfo> {
+        self.admission.list_available_models(&self.state)
+    }
+}
+
+/// Zero-contention thread-local xorshift64* PRNG (no external `rand` dependency).
+pub(crate) fn fast_rand_u64() -> u64 {
+    thread_local! {
+        static RNG_STATE: Cell<u64> = Cell::new({
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(0x9e37_79b9_7f4a_7c15);
+            let s = h.finish();
+            if s == 0 { 0xdead_beef_cafe_babe } else { s }
+        });
+    }
+    RNG_STATE.with(|cell| {
+        let mut x = cell.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        cell.set(x);
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    })
 }

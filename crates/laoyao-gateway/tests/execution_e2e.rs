@@ -227,6 +227,7 @@ impl ControlPlane for E2eControl {
 
     async fn select_prefill(
         &self,
+        _logical_model: &str,
         _variant: &ModelVariant,
         _session_id: Option<&str>,
         _prefix_tokens: &[TokenId],
