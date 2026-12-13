@@ -44,6 +44,7 @@ struct RealGrpcMockInfer {
     behavior: MockBackendBehavior,
     cancelled: Arc<Mutex<Vec<String>>>,
     cancel_notify: Arc<Notify>,
+    received_submits: Arc<Mutex<Vec<wire::SubmitRequest>>>,
 }
 
 #[async_trait]
@@ -64,6 +65,7 @@ impl RequestService for RealGrpcMockInfer {
             Some(wire::request_command::Command::Submit(s)) => s,
             _ => return Err(Status::invalid_argument("first frame must be submit")),
         };
+        self.received_submits.lock().unwrap().push(submit.clone());
 
         let req_id = submit.request_id.clone();
         let (tx, rx) = mpsc::channel(16);
@@ -79,7 +81,10 @@ impl RequestService for RealGrpcMockInfer {
                             request_id: req_id,
                             new_token_ids: first_tokens,
                             completion: Some(wire::request_event::Completion::HandoffComplete(
-                                wire::HandoffComplete {},
+                                wire::HandoffComplete {
+                                    source_address: "10.0.0.10:50051".into(),
+                                    export_id: "exp-e2e-1".into(),
+                                },
                             )),
                         }))
                         .await;
@@ -139,15 +144,22 @@ impl RequestService for RealGrpcMockInfer {
 
 async fn spawn_grpc_mock(
     behavior: MockBackendBehavior,
-) -> (String, Arc<Mutex<Vec<String>>>, Arc<Notify>) {
+) -> (
+    String,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Notify>,
+    Arc<Mutex<Vec<wire::SubmitRequest>>>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let cancelled = Arc::new(Mutex::new(Vec::new()));
     let notify = Arc::new(Notify::new());
+    let submits = Arc::new(Mutex::new(Vec::new()));
     let svc = RealGrpcMockInfer {
         behavior,
         cancelled: cancelled.clone(),
         cancel_notify: notify.clone(),
+        received_submits: submits.clone(),
     };
     tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
@@ -155,7 +167,7 @@ async fn spawn_grpc_mock(
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await;
     });
-    (addr, cancelled, notify)
+    (addr, cancelled, notify, submits)
 }
 
 struct E2eControl {
@@ -225,6 +237,7 @@ impl ControlPlane for E2eControl {
         Ok(SelectedInstance {
             instance_id: "prefill-0".into(),
             grpc_addr: self.prefill_addr.clone(),
+            remote_kv_hint: None,
             load_guard: LoadGuard::new(move || {
                 loads.fetch_sub(1, Ordering::SeqCst);
             }),
@@ -242,6 +255,7 @@ impl ControlPlane for E2eControl {
         Ok(SelectedInstance {
             instance_id: "decode-0".into(),
             grpc_addr: self.decode_addr.clone(),
+            remote_kv_hint: None,
             load_guard: LoadGuard::new(move || {
                 loads.fetch_sub(1, Ordering::SeqCst);
             }),
@@ -311,11 +325,11 @@ async fn e2e_auth_probes_tokenize_and_pd_chat_stream_and_non_stream() {
         )
         .unwrap();
 
-    let (p_addr, _, _) = spawn_grpc_mock(MockBackendBehavior::PrefillHandoff {
+    let (p_addr, _, _, _) = spawn_grpc_mock(MockBackendBehavior::PrefillHandoff {
         first_tokens: p_tokens,
     })
     .await;
-    let (d_addr, _, _) = spawn_grpc_mock(MockBackendBehavior::DecodeFinish {
+    let (d_addr, _, _, d_submits) = spawn_grpc_mock(MockBackendBehavior::DecodeFinish {
         chunks: vec![d_chunk1, d_chunk2],
     })
     .await;
@@ -415,7 +429,29 @@ async fn e2e_auth_probes_tokenize_and_pd_chat_stream_and_non_stream() {
         serde_json::from_slice(&tok_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(tok_json["count"].as_u64().unwrap() > 0);
 
-    // 4. Non-streaming P->D chat completion parses Kimi K3 reasoning + content + tool_calls!
+    // 3b. Invalid sampling parameter fails fast with 400.
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Authorization", "Bearer sk-laoyao-secret")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "temperature": -0.5
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Non-streaming P->D chat completion parses Kimi K3 reasoning + content + tool_calls,
+    //    and forwards HandoffComplete -> Decode SubmitRequest.remote_kv + SamplingParams!
     let chat_resp = app
         .clone()
         .oneshot(
@@ -426,6 +462,10 @@ async fn e2e_auth_probes_tokenize_and_pd_chat_stream_and_non_stream() {
                     json!({
                         "model": "kimi-k3.1-pro",
                         "messages": [{"role": "user", "content": "北京天气"}],
+                        "temperature": 0.7,
+                        "top_p": 0.9,
+                        "top_k": 40,
+                        "seed": 42,
                         "stream": false
                     })
                     .to_string(),
@@ -435,6 +475,19 @@ async fn e2e_auth_probes_tokenize_and_pd_chat_stream_and_non_stream() {
         .await
         .unwrap();
     assert_eq!(chat_resp.status(), StatusCode::OK);
+    {
+        let subs = d_submits.lock().unwrap();
+        let d_sub = subs.last().expect("decode received submit");
+        let rk = d_sub.remote_kv.as_ref().expect("remote_kv forwarded to decode");
+        assert_eq!(rk.source_address, "10.0.0.10:50051");
+        assert_eq!(rk.export_id, "exp-e2e-1");
+        assert_eq!(rk.mode, wire::remote_kv_hint::Mode::RequestHandoff as i32);
+        let sp = d_sub.sampling.as_ref().expect("sampling forwarded");
+        assert!((sp.temperature.unwrap() - 0.7).abs() < 1e-5);
+        assert!((sp.top_p.unwrap() - 0.9).abs() < 1e-5);
+        assert_eq!(sp.top_k, Some(40));
+        assert_eq!(sp.seed, Some(42));
+    }
     let chat_json: Value =
         serde_json::from_slice(&chat_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
@@ -505,13 +558,13 @@ async fn e2e_text_completions_bypass_chat_xtml_parser() {
         .encode("42 is the answer", false)
         .unwrap();
 
-    let (infer_addr, _, _) = spawn_grpc_mock(MockBackendBehavior::DecodeFinish {
+    let (infer_addr, _, _, _) = spawn_grpc_mock(MockBackendBehavior::DecodeFinish {
         chunks: vec![plain_tokens],
     })
     .await;
 
     let control = Arc::new(E2eControl {
-        mode: DeploymentMode::Unified,
+        mode: DeploymentMode::Hybrid,
         prefill_addr: infer_addr.clone(),
         decode_addr: infer_addr,
         assets,
@@ -603,13 +656,13 @@ async fn e2e_real_tcp_client_disconnect_propagates_cancel_to_grpc_backend() {
         .encode("<|close|>think<|sep|><|open|>response<|sep|>streaming...", true)
         .unwrap();
 
-    let (infer_addr, cancelled, cancel_notify) = spawn_grpc_mock(
+    let (infer_addr, cancelled, cancel_notify, _) = spawn_grpc_mock(
         MockBackendBehavior::HoldUntilCancelled { first_tokens },
     )
     .await;
 
     let control = Arc::new(E2eControl {
-        mode: DeploymentMode::Unified,
+        mode: DeploymentMode::Hybrid,
         prefill_addr: infer_addr.clone(),
         decode_addr: infer_addr,
         assets,

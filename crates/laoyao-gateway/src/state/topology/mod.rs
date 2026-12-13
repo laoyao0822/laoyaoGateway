@@ -135,7 +135,7 @@ impl TopologyStore {
         let mut all_instances: Vec<InstanceEntry> = Vec::new();
         let mut prefills_by_v: HashMap<ModelVariant, Vec<InstanceEntry>> = HashMap::new();
         let mut decodes_by_v: HashMap<ModelVariant, Vec<InstanceEntry>> = HashMap::new();
-        let mut has_unified: HashSet<ModelVariant> = HashSet::new();
+        let mut has_hybrid: HashSet<ModelVariant> = HashSet::new();
         let mut page_size_by_v: HashMap<ModelVariant, usize> = HashMap::new();
 
         for spec in draft.instances.values() {
@@ -168,8 +168,8 @@ impl TopologyStore {
                         .or_default()
                         .push(entry);
                 }
-                InstanceRole::Unified => {
-                    has_unified.insert(spec.variant.clone());
+                InstanceRole::Hybrid => {
+                    has_hybrid.insert(spec.variant.clone());
                     prefills_by_v
                         .entry(spec.variant.clone())
                         .or_default()
@@ -191,8 +191,8 @@ impl TopologyStore {
             let mut decodes = decodes_by_v.remove(&variant).unwrap_or_default();
             prefills.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
             decodes.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
-            let mode = if has_unified.contains(&variant) {
-                DeploymentMode::Unified
+            let mode = if has_hybrid.contains(&variant) {
+                DeploymentMode::Hybrid
             } else {
                 DeploymentMode::Disaggregated
             };

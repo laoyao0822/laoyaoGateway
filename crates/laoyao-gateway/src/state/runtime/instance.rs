@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
+use serde::Deserialize;
+
 use crate::control::LoadGuard;
 
 const NEVER_POLLED: u64 = u64::MAX;
@@ -46,12 +48,65 @@ impl Default for CircuitConfig {
     }
 }
 
+/// Subset of `laoyaoInfer` `MonitorHttpServer` `GET /load` per-DP-domain JSON object.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InferDomainLoad {
+    pub active_tokens: usize,
+    pub hbm_used_ratio: f64,
+    pub ema_step_latency_us: f64,
+}
+
+/// Subset of `laoyaoInfer` `MonitorHttpServer` `GET /load` JSON response.
+/// Required fields are deserialized strictly (no silent defaults) so schema mismatches fail fast.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InferLoadPayload {
+    pub healthy: bool,
+    pub waiting_requests: usize,
+    pub active_requests: usize,
+    pub dram_used_ratio: f64,
+    pub domains: Vec<InferDomainLoad>,
+}
+
+fn ratio_to_bps(ratio: f64) -> u32 {
+    if !ratio.is_finite() {
+        0
+    } else {
+        (ratio.clamp(0.0, 1.0) * 10_000.0).round() as u32
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RemoteMetrics {
     pub running_reqs: u32,
     pub waiting_reqs: u32,
-    pub prefill_tokens: u64,
+    pub active_tokens: u64,
     pub kv_cache_usage_bps: u32,
+    pub dram_usage_bps: u32,
+    pub ema_step_latency_us: u64,
+}
+
+impl RemoteMetrics {
+    /// Aggregate a `laoyaoInfer` `/load` snapshot (taking bottleneck max across DP domains).
+    pub fn from_infer_load(load: &InferLoadPayload) -> Self {
+        let mut active_tokens: u64 = 0;
+        let mut max_hbm_bps: u32 = 0;
+        let mut max_ema_us: u64 = 0;
+        for d in &load.domains {
+            active_tokens = active_tokens.saturating_add(d.active_tokens as u64);
+            max_hbm_bps = max_hbm_bps.max(ratio_to_bps(d.hbm_used_ratio));
+            if d.ema_step_latency_us.is_finite() && d.ema_step_latency_us > 0.0 {
+                max_ema_us = max_ema_us.max(d.ema_step_latency_us.round() as u64);
+            }
+        }
+        Self {
+            running_reqs: load.active_requests.min(u32::MAX as usize) as u32,
+            waiting_reqs: load.waiting_requests.min(u32::MAX as usize) as u32,
+            active_tokens,
+            kv_cache_usage_bps: max_hbm_bps,
+            dram_usage_bps: ratio_to_bps(load.dram_used_ratio),
+            ema_step_latency_us: max_ema_us,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +114,8 @@ pub struct InstanceLoadView {
     pub effective_reqs: u32,
     pub effective_tokens: u64,
     pub kv_cache_usage_bps: u32,
+    pub dram_usage_bps: u32,
+    pub ema_step_latency_us: u64,
     pub local_inflight_reqs: u32,
     pub local_inflight_tokens: u64,
     pub metrics_healthy: bool,
@@ -73,8 +130,10 @@ pub struct InstanceLoadView {
 pub struct InstanceRuntime {
     remote_running_reqs: AtomicU32,
     remote_waiting_reqs: AtomicU32,
-    remote_prefill_tokens: AtomicU64,
+    remote_active_tokens: AtomicU64,
     kv_cache_usage_bps: AtomicU32,
+    dram_usage_bps: AtomicU32,
+    ema_step_latency_us: AtomicU64,
     metrics_updated_mono_ms: AtomicU64,
     metrics_healthy: AtomicBool,
 
@@ -100,8 +159,10 @@ impl InstanceRuntime {
         Self {
             remote_running_reqs: AtomicU32::new(0),
             remote_waiting_reqs: AtomicU32::new(0),
-            remote_prefill_tokens: AtomicU64::new(0),
+            remote_active_tokens: AtomicU64::new(0),
             kv_cache_usage_bps: AtomicU32::new(0),
+            dram_usage_bps: AtomicU32::new(0),
+            ema_step_latency_us: AtomicU64::new(0),
             metrics_updated_mono_ms: AtomicU64::new(NEVER_POLLED),
             metrics_healthy: AtomicBool::new(true),
             delta_since_poll_reqs: AtomicU32::new(0),
@@ -115,12 +176,23 @@ impl InstanceRuntime {
         }
     }
 
+    /// Apply a parsed `laoyaoInfer` `GET /load` JSON snapshot directly.
+    pub fn apply_infer_load(&self, payload: &InferLoadPayload, now_mono_ms: u64) {
+        if !payload.healthy {
+            self.mark_metrics_unhealthy();
+            return;
+        }
+        self.apply_remote_metrics(RemoteMetrics::from_infer_load(payload), now_mono_ms);
+    }
+
     /// Overwrite remote metrics pulled from `laoyaoInfer` and zero gap deltas to avoid double counting.
     pub fn apply_remote_metrics(&self, m: RemoteMetrics, now_mono_ms: u64) {
         self.remote_running_reqs.store(m.running_reqs, Ordering::Relaxed);
         self.remote_waiting_reqs.store(m.waiting_reqs, Ordering::Relaxed);
-        self.remote_prefill_tokens.store(m.prefill_tokens, Ordering::Relaxed);
+        self.remote_active_tokens.store(m.active_tokens, Ordering::Relaxed);
         self.kv_cache_usage_bps.store(m.kv_cache_usage_bps.min(10_000), Ordering::Relaxed);
+        self.dram_usage_bps.store(m.dram_usage_bps.min(10_000), Ordering::Relaxed);
+        self.ema_step_latency_us.store(m.ema_step_latency_us, Ordering::Relaxed);
         self.delta_since_poll_reqs.store(0, Ordering::Relaxed);
         self.delta_since_poll_tokens.store(0, Ordering::Relaxed);
         self.metrics_healthy.store(true, Ordering::Relaxed);
@@ -155,20 +227,27 @@ impl InstanceRuntime {
         let local_reqs = self.local_inflight_reqs.load(Ordering::Relaxed);
         let local_tokens = self.local_inflight_tokens.load(Ordering::Relaxed);
 
-        let (effective_reqs, effective_tokens, kv_bps) = if !metrics_stale && metrics_healthy {
-            let r = self
-                .remote_running_reqs
-                .load(Ordering::Relaxed)
-                .saturating_add(self.remote_waiting_reqs.load(Ordering::Relaxed))
-                .saturating_add(self.delta_since_poll_reqs.load(Ordering::Relaxed));
-            let t = self
-                .remote_prefill_tokens
-                .load(Ordering::Relaxed)
-                .saturating_add(self.delta_since_poll_tokens.load(Ordering::Relaxed));
-            (r, t, self.kv_cache_usage_bps.load(Ordering::Relaxed))
-        } else {
-            (local_reqs, local_tokens, 0)
-        };
+        let (effective_reqs, effective_tokens, kv_bps, dram_bps, ema_us) =
+            if !metrics_stale && metrics_healthy {
+                let r = self
+                    .remote_running_reqs
+                    .load(Ordering::Relaxed)
+                    .saturating_add(self.remote_waiting_reqs.load(Ordering::Relaxed))
+                    .saturating_add(self.delta_since_poll_reqs.load(Ordering::Relaxed));
+                let t = self
+                    .remote_active_tokens
+                    .load(Ordering::Relaxed)
+                    .saturating_add(self.delta_since_poll_tokens.load(Ordering::Relaxed));
+                (
+                    r,
+                    t,
+                    self.kv_cache_usage_bps.load(Ordering::Relaxed),
+                    self.dram_usage_bps.load(Ordering::Relaxed),
+                    self.ema_step_latency_us.load(Ordering::Relaxed),
+                )
+            } else {
+                (local_reqs, local_tokens, 0, 0, 0)
+            };
 
         let circuit_state = self.circuit_state();
         let circuit_open_blocking = circuit_state == CircuitState::Open
@@ -178,6 +257,8 @@ impl InstanceRuntime {
             effective_reqs,
             effective_tokens,
             kv_cache_usage_bps: kv_bps,
+            dram_usage_bps: dram_bps,
+            ema_step_latency_us: ema_us,
             local_inflight_reqs: local_reqs,
             local_inflight_tokens: local_tokens,
             metrics_healthy,

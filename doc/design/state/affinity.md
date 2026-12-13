@@ -31,7 +31,7 @@ flowchart TD
 | 字段 | 含义与作用 |
 | --- | --- |
 | `variant: ModelVariant` | 该会话锁定的模型与权重版本（供入口阶段优先复用同一灰度版本） |
-| `instance_id: String` | 当前归属的 Prefill（或 Unified）实例 ID |
+| `instance_id: String` | 当前归属的 Prefill（或 Hybrid）实例 ID |
 | `stamp: Stamp` | 跨网关 LWW 版本戳（`wall_ts_ms + node_hash`） |
 | `expires_at_mono_ms: u64` | 本机单调时钟过期时刻（滑动续期） |
 | `last_migrated_mono_ms: u64` | 上次发生迁移的单调时刻，用于 `migration_cooldown_ms` 冷却期防乒乓 |

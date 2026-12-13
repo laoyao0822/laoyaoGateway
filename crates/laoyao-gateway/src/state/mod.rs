@@ -13,9 +13,10 @@ pub use affinity::{
     SessionAffinityTable, SessionConfig, SessionLookup, PREFIX_DOMAIN_ID, SESSION_DOMAIN_ID,
 };
 pub use runtime::{
-    default_load_score, CircuitAcquire, CircuitConfig, CircuitState, InstanceLoadView,
-    InstanceRuntime, PoolKey, PoolLoadView, PoolRole, PoolThresholds, PoolViewStore, QuotaReject,
-    QuotaStore, RemoteMetrics, RuntimeRegistry, RuntimeStore,
+    default_load_score, CircuitAcquire, CircuitConfig, CircuitState, InferDomainLoad,
+    InferLoadPayload, InstanceLoadView, InstanceRuntime, PoolKey, PoolLoadView, PoolRole,
+    PoolThresholds, PoolViewStore, QuotaReject, QuotaStore, RemoteMetrics, RuntimeRegistry,
+    RuntimeStore,
 };
 pub use sync::{
     fnv1a_64, fnv1a_extend, BoundedOutboundQueue, ClockSnapshot, DeltaBatch, DeltaRingBuffer,

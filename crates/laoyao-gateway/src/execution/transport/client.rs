@@ -8,6 +8,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::execution::transport::pool::{ChannelPool, TransportConfig};
 use crate::execution::transport::stream::{InferError, InferStream, InferSubmit};
+use crate::protocol::internal::RemoteKvMode;
 
 #[async_trait]
 pub trait InferClient: Send + Sync {
@@ -45,6 +46,21 @@ impl InferClient for GrpcInferClient {
         // never blocks or fails due to full buffer.
         let (cmd_tx, cmd_rx) = mpsc::channel::<wire::RequestCommand>(4);
 
+        let remote_kv = submit.remote_kv.map(|rk| wire::RemoteKvHint {
+            source_address: rk.source_address,
+            export_id: rk.export_id,
+            mode: match rk.mode {
+                RemoteKvMode::PrefixPull => wire::remote_kv_hint::Mode::PrefixPull as i32,
+                RemoteKvMode::RequestHandoff => wire::remote_kv_hint::Mode::RequestHandoff as i32,
+            },
+        });
+        let sampling = submit.sampling.map(|s| wire::SamplingParams {
+            temperature: s.temperature,
+            top_p: s.top_p,
+            top_k: s.top_k,
+            seed: s.seed,
+        });
+
         let request_id = submit.request_id.clone();
         let first_cmd = wire::RequestCommand {
             command: Some(wire::request_command::Command::Submit(
@@ -54,6 +70,8 @@ impl InferClient for GrpcInferClient {
                     max_new_tokens: submit.max_new_tokens,
                     eos_token_ids: submit.eos_token_ids,
                     entry_stage: submit.stage.to_wire(),
+                    remote_kv,
+                    sampling,
                 },
             )),
         };
@@ -166,7 +184,10 @@ mod tests {
                                 request_id: req_id.clone(),
                                 new_token_ids: vec![99],
                                 completion: Some(wire::request_event::Completion::HandoffComplete(
-                                    wire::HandoffComplete {},
+                                    wire::HandoffComplete {
+                                        source_address: "10.0.0.1:50051".into(),
+                                        export_id: "exp-42".into(),
+                                    },
                                 )),
                             }))
                             .await;
@@ -230,6 +251,8 @@ mod tests {
                     max_new_tokens: 16,
                     eos_token_ids: vec![163586],
                     stage: InferStage::Prefill,
+                    remote_kv: None,
+                    sampling: None,
                 },
             )
             .await
@@ -256,13 +279,23 @@ mod tests {
                     max_new_tokens: 16,
                     eos_token_ids: vec![163586],
                     stage: InferStage::Prefill,
+                    remote_kv: None,
+                    sampling: None,
                 },
             )
             .await
             .unwrap();
         let ev = p_stream.next_event().await.unwrap().unwrap();
         assert_eq!(ev.new_token_ids, vec![99]);
-        assert_eq!(ev.completion, Some(InferCompletion::HandoffComplete));
+        assert_eq!(
+            ev.completion,
+            Some(InferCompletion::HandoffComplete(Some(
+                crate::protocol::internal::RemoteKvHint::request_handoff(
+                    "10.0.0.1:50051",
+                    "exp-42"
+                )
+            )))
+        );
     }
 
     #[tokio::test]
@@ -280,6 +313,8 @@ mod tests {
                         max_new_tokens: 32,
                         eos_token_ids: vec![],
                         stage: InferStage::Decode,
+                        remote_kv: None,
+                        sampling: None,
                     },
                 )
                 .await
@@ -313,6 +348,8 @@ mod tests {
                     max_new_tokens: 8,
                     eos_token_ids: vec![],
                     stage: InferStage::Prefill,
+                    remote_kv: None,
+                    sampling: None,
                 },
             )
             .await
@@ -327,6 +364,8 @@ mod tests {
                     max_new_tokens: 8,
                     eos_token_ids: vec![],
                     stage: InferStage::Prefill,
+                    remote_kv: None,
+                    sampling: None,
                 },
             )
             .await
@@ -343,6 +382,8 @@ mod tests {
                     max_new_tokens: 8,
                     eos_token_ids: vec![],
                     stage: InferStage::Prefill,
+                    remote_kv: None,
+                    sampling: None,
                 },
             )
             .await

@@ -6,7 +6,7 @@ use laoyao_proto::infer::v1 as wire;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::protocol::internal::TokenId;
+use crate::protocol::internal::{RemoteKvHint, SamplingParams, TokenId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InferStage {
@@ -23,6 +23,26 @@ impl InferStage {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InferSampling {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i32>,
+    pub seed: Option<i64>,
+}
+
+impl InferSampling {
+    pub fn from_params(p: &SamplingParams) -> Option<Self> {
+        (p.temperature.is_some() || p.top_p.is_some() || p.top_k.is_some() || p.seed.is_some())
+            .then_some(Self {
+                temperature: p.temperature,
+                top_p: p.top_p,
+                top_k: p.top_k,
+                seed: p.seed,
+            })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InferSubmit {
     pub request_id: String,
@@ -30,6 +50,8 @@ pub struct InferSubmit {
     pub max_new_tokens: u64,
     pub eos_token_ids: Vec<TokenId>,
     pub stage: InferStage,
+    pub remote_kv: Option<RemoteKvHint>,
+    pub sampling: Option<InferSampling>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,10 +62,10 @@ pub enum InferFinishReason {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferCompletion {
     Finish(InferFinishReason),
-    HandoffComplete,
+    HandoffComplete(Option<RemoteKvHint>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,8 +200,10 @@ impl Drop for InferStream {
 
 fn decode_wire_event(ev: wire::RequestEvent) -> InferEvent {
     let completion = match ev.completion {
-        Some(wire::request_event::Completion::HandoffComplete(_)) => {
-            Some(InferCompletion::HandoffComplete)
+        Some(wire::request_event::Completion::HandoffComplete(hc)) => {
+            let hint = (!hc.source_address.is_empty() && !hc.export_id.is_empty())
+                .then(|| RemoteKvHint::request_handoff(hc.source_address, hc.export_id));
+            Some(InferCompletion::HandoffComplete(hint))
         }
         Some(wire::request_event::Completion::FinishReason(raw)) => {
             let reason = match wire::FinishReason::try_from(raw) {

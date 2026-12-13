@@ -20,8 +20,42 @@ pub struct ModelVariant {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeploymentMode {
-    Unified,
+    Hybrid,
     Disaggregated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteKvMode {
+    PrefixPull,
+    RequestHandoff,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteKvHint {
+    pub source_address: String,
+    pub export_id: String,
+    pub mode: RemoteKvMode,
+}
+
+impl RemoteKvHint {
+    pub fn prefix_pull(source_address: impl Into<String>) -> Self {
+        Self {
+            source_address: source_address.into(),
+            export_id: String::new(),
+            mode: RemoteKvMode::PrefixPull,
+        }
+    }
+
+    pub fn request_handoff(
+        source_address: impl Into<String>,
+        export_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            source_address: source_address.into(),
+            export_id: export_id.into(),
+            mode: RemoteKvMode::RequestHandoff,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +88,34 @@ pub struct SamplingParams {
     pub stop_token_ids: Vec<TokenId>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    pub top_k: Option<i32>,
+    pub seed: Option<i64>,
+}
+
+impl SamplingParams {
+    /// Validate sampling parameters against `laoyaoInfer`'s `request_service.proto` constraints.
+    pub fn validate(&self) -> Result<(), GatewayError> {
+        if let Some(t) = self.temperature {
+            if !t.is_finite() || t < 0.0 {
+                return Err(GatewayError::InvalidRequest(
+                    "temperature must be a finite number >= 0".into(),
+                ));
+            }
+        }
+        if let Some(p) = self.top_p {
+            if !p.is_finite() || p <= 0.0 || p > 1.0 {
+                return Err(GatewayError::InvalidRequest(
+                    "top_p must be a finite number in (0, 1]".into(),
+                ));
+            }
+        }
+        if let Some(k) = self.top_k {
+            if k < 0 {
+                return Err(GatewayError::InvalidRequest("top_k must be >= 0".into()));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for SamplingParams {
@@ -64,6 +126,8 @@ impl Default for SamplingParams {
             stop_token_ids: Vec::new(),
             temperature: None,
             top_p: None,
+            top_k: None,
+            seed: None,
         }
     }
 }

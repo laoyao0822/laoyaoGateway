@@ -34,6 +34,10 @@ pub struct CommonRequestParams {
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
+    pub top_k: Option<i32>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
     pub stop: Option<StopInput>,
     #[serde(default)]
     pub stop_token_ids: Option<Vec<TokenId>>,

@@ -47,7 +47,9 @@ pub struct PoolLoadView {
 pub fn default_load_score(view: &InstanceLoadView) -> u64 {
     let base = (view.effective_reqs as u64) * 100
         + (view.kv_cache_usage_bps as u64) / 10
-        + (view.effective_tokens / 1024);
+        + (view.dram_usage_bps as u64) / 40
+        + (view.effective_tokens / 1024)
+        + (view.ema_step_latency_us / 1_000);
     if view.metrics_stale {
         base.saturating_add(500)
     } else {

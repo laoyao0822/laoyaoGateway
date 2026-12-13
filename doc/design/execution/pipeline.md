@@ -1,11 +1,11 @@
 # Pipeline 单请求编排与文本流水线
 
-本文档定义执行层 `Pipeline` 的请求上下文、与控制层和文本内核的协作流程、Unified 与 P/D 分离交接状态机、出口流式解析及容错取消规则。`Pipeline` 只管单条请求的业务步骤，不碰 HTTP 报文格式也不直接管理 gRPC 连接池。[执行层总览](overview.md)
+本文档定义执行层 `Pipeline` 的请求上下文、与控制层和文本内核的协作流程、Hybrid 与 P/D 分离交接状态机、出口流式解析及容错取消规则。`Pipeline` 只管单条请求的业务步骤，不碰 HTTP 报文格式也不直接管理 gRPC 连接池。[执行层总览](overview.md)
 
 ## 核心设计
 
 1. **两步控制面交互，先定版本再编码**：请求进门先调 `control/` 完成准入校验并锁定 `ModelVariant(model, weight_version)`，再拿该版本对应的词表投递独立 CPU 池做模板渲染与 Tokenize，最后带 `session_id` 与前缀信息选路执行。这样既防止超载请求白耗 CPU，也杜绝词表与权重版本错配。
-2. **一套骨架同时承接 Unified 与 P/D 分离**：两种模式共用同一份 `RequestContext`、文本流水线和取消机制；P/D 分离下客户端连接全程留在 Gateway，收到 Prefill 的 `handoff_complete` 后再以同一 `request_id` 衔接同版本 Decode 实例。
+2. **一套骨架同时承接 Hybrid 与 P/D 分离**：两种模式共用同一份 `RequestContext`、文本流水线和取消机制；P/D 分离下客户端连接全程留在 Gateway，收到 Prefill 的 `handoff_complete(source_address, export_id)` 后再以同一 `request_id` 和 `RemoteKVHint(MODE_REQUEST_HANDOFF)` 衔接同版本 Decode 实例。
 3. **出口 3 级轻量流式状态机**：后端每批增量 token 顺序经过「增量 UTF-8 安全解码 → 停止词安全窗口截断 → Reasoning / Tool Call 流式解析」，在 I/O 线程微秒级完成且零乱码。
 4. **以 `first_token_sent` 划死重试红线**：仅在尚未向客户端发出任何首包之前允许透明换机重试（同时更换新 `request_id`）；已开始吐字后的中途故障在 P0 直接终止上报，同时留存 `emitted_token_ids` 供 P1 自动重算续写扩展。
 
@@ -16,7 +16,7 @@ flowchart TD
     Admit -->|"Permit + Variant + Assets"| Encode["2. 投递独立 CPU 池：模板渲染 + Tokenize"]
     Encode -->|"队列满 (429)"| FailFast
     Encode -->|"prompt_token_ids"| Mode{"该 Variant 部署模式"}
-    Mode -->|"Unified"| RunU["3a. 选 Unified 实例跑单条流"]
+    Mode -->|"Hybrid"| RunU["3a. 选 Hybrid 实例跑单条流"]
     Mode -->|"P/D 分离"| RunP["3b. 选 Prefill 实例跑 STAGE_PREFILL"]
     RunP -->|"收到 handoff_complete"| RunD["4. 同 Variant 选 Decode，同 request_id 跑 STAGE_DECODE"]
     RunU --> Done["Usage + FinishReason + 自动释放全部凭证"]
@@ -43,19 +43,19 @@ flowchart TD
 - **防控制 token 注入**：模板渲染时区分模板系统插入的 special tokens 与用户输入文本，防止用户输入伪造控制标记。
 - **`/v1/tokenize` 短路径**：只需向控制层取回目标版本的只读资产并在 CPU 池完成编码即可返回，不占推理并发配额，也不进入后端执行阶段。
 
-## Unified 与 P/D 分离执行流程
+## Hybrid 与 P/D 分离执行流程
 
-### Unified 模式
+### Hybrid 模式
 
-向 `control/` 申请一台同 `ModelVariant` 的健康 `Unified` 实例（获得 `LoadGuard`），经 `Transport` 打开一条双向流提交 `STAGE_PREFILL`，持续消费增量 token 直至收到 `FinishReason`。
+向 `control/` 申请一台同 `ModelVariant` 的健康 `Hybrid` 实例（获得 `LoadGuard`），经 `Transport` 打开一条双向流提交 `STAGE_PREFILL`（透传 `SamplingParams` 及可选迁移 `RemoteKVHint(MODE_PREFIX_PULL)`），持续消费增量 token 直至收到 `FinishReason`。
 
 ### P/D 分离交接模式
 
 对齐 `laoyaoInfer` 协议 [request_service.proto](../../../../laoyaoInfer/csrc/scheduler/request/request_io/server/request_service.proto)：
 
-1. **Prefill 阶段**：以 `(variant, session_id, prefix_tokens, excluded)` 向 `control/` 选定 Prefill 实例（持有 `LoadGuard_P`），以 `STAGE_PREFILL` 提交 `request_id` 与 `prompt_token_ids`。
-2. **首 token 与交接完成**：若 P 回包携带首 token，立刻经出口流式状态机推给客户端并置 `first_token_sent = true`。收到 `handoff_complete` 后关闭 P 流、释放 `LoadGuard_P`，并向 `control/` 上报 P 成功。
-3. **Decode 阶段**：以 `(variant, ctx_len, excluded)` 向 `control/` 在**同一 `ModelVariant`** 内选定健康 Decode 实例（持有 `LoadGuard_D`），使用**相同的 `request_id`** 提交 `STAGE_DECODE`。
+1. **Prefill 阶段**：以 `(variant, session_id, prefix_tokens, excluded)` 向 `control/` 选定 Prefill 实例（持有 `LoadGuard_P`），以 `STAGE_PREFILL` 提交 `request_id`、`prompt_token_ids`、`SamplingParams` 及可选 `RemoteKVHint(MODE_PREFIX_PULL)`。
+2. **首 token 与交接完成**：若 P 回包携带首 token，立刻经出口流式状态机推给客户端并置 `first_token_sent = true`。收到 `handoff_complete(source_address, export_id)` 后关闭 P 流、释放 `LoadGuard_P`，并向 `control/` 上报 P 成功。
+3. **Decode 阶段**：以 `(variant, ctx_len, excluded)` 向 `control/` 在**同一 `ModelVariant`** 内选定健康 Decode 实例（持有 `LoadGuard_D`），使用**相同的 `request_id`** 携带 `RemoteKVHint(MODE_REQUEST_HANDOFF)` 与 `SamplingParams` 提交 `STAGE_DECODE`。
 4. **持续生成与收尾**：持续消费 D 返回的增量 `new_token_ids`，直至收到 `FinishReason` 后发送 `Usage` 与 `Finish`，所有自动回收凭证随作用域结束归还计数。
 
 > **选 D 时机预留**：默认在收到 P 的 `handoff_complete` 后再选 D（适配 Pull 模式 KV 传输）；若后续 `laoyaoInfer` 采用 Push 模式（P 启动前必须获知目标 D 地址），只需把选 D 步骤提前至提交 P 之前，其余编排逻辑保持不变。

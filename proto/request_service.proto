@@ -12,12 +12,35 @@ enum Stage {
   STAGE_DECODE = 1;
 }
 
+message RemoteKVHint {
+  enum Mode {
+    MODE_PREFIX_PULL = 0;
+    MODE_REQUEST_HANDOFF = 1;
+  }
+  string source_address = 1;
+  string export_id = 2;
+  Mode mode = 3;
+}
+
+message SamplingParams {
+  // 未设置默认 0.0 (Greedy)；须为有限浮点数且 >= 0。
+  optional float temperature = 1;
+  // 未设置默认 1.0；须为有限浮点数且在 (0, 1]。
+  optional float top_p = 2;
+  // 未设置默认 0（关闭 top-k 过滤）；须 >= 0。
+  optional int32 top_k = 3;
+  // 可选确定性随机种子；未设置时由 Worker 在请求入场时生成 64 位随机种子。
+  optional int64 seed = 4;
+}
+
 message SubmitRequest {
   string request_id = 1;
   repeated int32 prompt_token_ids = 2;
   uint64 max_new_tokens = 3;
   repeated int32 eos_token_ids = 4;
   Stage entry_stage = 5;
+  RemoteKVHint remote_kv = 6;
+  SamplingParams sampling = 7;
 }
 
 message CancelRequest {
@@ -39,7 +62,10 @@ enum FinishReason {
   FINISH_ERROR = 4;
 }
 
-message HandoffComplete {}
+message HandoffComplete {
+  string source_address = 1;
+  string export_id = 2;
+}
 
 message RequestEvent {
   string request_id = 1;

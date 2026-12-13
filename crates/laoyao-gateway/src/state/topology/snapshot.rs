@@ -13,7 +13,7 @@ use crate::state::topology::assets::AssetSpec;
 pub enum InstanceRole {
     Prefill,
     Decode,
-    Unified,
+    Hybrid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

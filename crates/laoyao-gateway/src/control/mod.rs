@@ -3,7 +3,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use laoyao_text::ModelTextAssets;
 
-use crate::protocol::internal::{DeploymentMode, GatewayError, ModelVariant, TokenId};
+use crate::protocol::internal::{
+    DeploymentMode, GatewayError, ModelVariant, RemoteKvHint, TokenId,
+};
 
 struct DropGuard(Option<Box<dyn FnOnce() + Send>>);
 
@@ -76,6 +78,7 @@ pub struct ResolvedAdmission {
 pub struct SelectedInstance {
     pub instance_id: String,
     pub grpc_addr: String,
+    pub remote_kv_hint: Option<RemoteKvHint>,
     pub load_guard: LoadGuard,
 }
 

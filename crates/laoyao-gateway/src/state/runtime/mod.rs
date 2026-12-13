@@ -3,8 +3,8 @@ pub mod pool_view;
 pub mod quota;
 
 pub use instance::{
-    CircuitAcquire, CircuitConfig, CircuitState, InstanceLoadView, InstanceRuntime, RemoteMetrics,
-    RuntimeStore,
+    CircuitAcquire, CircuitConfig, CircuitState, InferDomainLoad, InferLoadPayload,
+    InstanceLoadView, InstanceRuntime, RemoteMetrics, RuntimeStore,
 };
 pub use pool_view::{default_load_score, PoolKey, PoolLoadView, PoolRole, PoolThresholds, PoolViewStore};
 pub use quota::{QuotaReject, QuotaStore};

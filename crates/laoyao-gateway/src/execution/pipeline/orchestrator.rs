@@ -14,11 +14,12 @@ use crate::control::{
 use crate::execution::pipeline::context::RequestContext;
 use crate::execution::pipeline::text_runner::TextRunner;
 use crate::execution::transport::{
-    InferClient, InferCompletion, InferError, InferFinishReason, InferStage, InferSubmit,
+    InferClient, InferCompletion, InferError, InferFinishReason, InferSampling, InferStage,
+    InferSubmit,
 };
 use crate::protocol::internal::{
-    DeploymentMode, FinishReason, GatewayError, InferenceRequest, RequestInput, StreamEvent,
-    TokenId, TokenizeRequest, TokenizeResult, ToolCallDelta, Usage,
+    DeploymentMode, FinishReason, GatewayError, InferenceRequest, RemoteKvHint, RequestInput,
+    StreamEvent, TokenId, TokenizeRequest, TokenizeResult, ToolCallDelta, Usage,
 };
 
 #[derive(Debug, Clone)]
@@ -280,7 +281,7 @@ enum StepAbort {
 
 enum StageOutcome {
     Finished(FinishReason),
-    HandoffComplete,
+    HandoffComplete(Option<RemoteKvHint>),
 }
 
 struct AttemptEnv<'a> {
@@ -391,7 +392,7 @@ async fn run_attempt(
     ctx: &mut RequestContext,
     output: &mut OutputPipeline,
 ) -> Result<FinishReason, StepAbort> {
-    let prefill = env
+    let mut prefill = env
         .control
         .select_prefill(
             &ctx.variant,
@@ -403,18 +404,21 @@ async fn run_attempt(
         .map_err(StepAbort::Fatal)?;
 
     // `prefill` (and its LoadGuard) is moved into `run_stage` and dropped before Decode starts.
-    if let StageOutcome::Finished(reason) = run_stage(
+    let prefill_hint = prefill.remote_kv_hint.take();
+    let handoff_hint = match run_stage(
         env,
         prefill,
         InferStage::Prefill,
+        prefill_hint,
         mode == DeploymentMode::Disaggregated,
         ctx,
         output,
     )
     .await?
     {
-        return Ok(reason);
-    }
+        StageOutcome::Finished(reason) => return Ok(reason),
+        StageOutcome::HandoffComplete(hint) => hint,
+    };
 
     let decode = env
         .control
@@ -422,9 +426,19 @@ async fn run_attempt(
         .await
         .map_err(StepAbort::Fatal)?;
 
-    match run_stage(env, decode, InferStage::Decode, false, ctx, output).await? {
+    match run_stage(
+        env,
+        decode,
+        InferStage::Decode,
+        handoff_hint,
+        false,
+        ctx,
+        output,
+    )
+    .await?
+    {
         StageOutcome::Finished(reason) => Ok(reason),
-        StageOutcome::HandoffComplete => unreachable!("allow_handoff is false"),
+        StageOutcome::HandoffComplete(_) => unreachable!("allow_handoff is false"),
     }
 }
 
@@ -432,6 +446,7 @@ async fn run_stage(
     env: &AttemptEnv<'_>,
     selected: SelectedInstance,
     stage: InferStage,
+    remote_kv: Option<RemoteKvHint>,
     allow_handoff: bool,
     ctx: &mut RequestContext,
     output: &mut OutputPipeline,
@@ -443,6 +458,8 @@ async fn run_stage(
         max_new_tokens: env.req.sampling.max_new_tokens,
         eos_token_ids: build_eos_list(ctx, env.req),
         stage,
+        remote_kv,
+        sampling: InferSampling::from_params(&env.req.sampling),
     };
     let mut stream = env
         .client
@@ -500,11 +517,11 @@ async fn run_stage(
                 }
                 if let Some(comp) = ev.completion {
                     return match comp {
-                        InferCompletion::HandoffComplete if allow_handoff => {
+                        InferCompletion::HandoffComplete(meta) if allow_handoff => {
                             env.control.report_outcome(id, InstanceOutcome::Success);
-                            Ok(StageOutcome::HandoffComplete)
+                            Ok(StageOutcome::HandoffComplete(meta))
                         }
-                        InferCompletion::HandoffComplete => {
+                        InferCompletion::HandoffComplete(_) => {
                             env.control.report_outcome(id, InstanceOutcome::NonRetryableError);
                             Err(StepAbort::Fatal(GatewayError::UpstreamError(format!(
                                 "unexpected handoff_complete in {stage:?} stage"
@@ -666,6 +683,7 @@ mod tests {
             Ok(SelectedInstance {
                 instance_id: id.clone(),
                 grpc_addr: addr.clone(),
+                remote_kv_hint: None,
                 load_guard: self.make_load_guard(id),
             })
         }
@@ -694,6 +712,7 @@ mod tests {
             Ok(SelectedInstance {
                 instance_id: id.clone(),
                 grpc_addr: addr.clone(),
+                remote_kv_hint: None,
                 load_guard: self.make_load_guard(id),
             })
         }
@@ -773,15 +792,22 @@ mod tests {
     #[tokio::test]
     async fn disaggregated_pd_handoff_preserves_request_id_and_releases_p_load_before_d() {
         let control = Arc::new(FakeControl::new(DeploymentMode::Disaggregated));
-        let seen_submits = Arc::new(Mutex::new(Vec::<(String, String, InferStage)>::new()));
+        let seen_submits = Arc::new(Mutex::new(Vec::<(
+            String,
+            String,
+            InferStage,
+            Option<RemoteKvHint>,
+        )>::new()));
         let seen_clone = seen_submits.clone();
 
         let client = Arc::new(MockInferClient {
             handler: Box::new(move |addr, submit| {
-                seen_clone
-                    .lock()
-                    .unwrap()
-                    .push((addr.clone(), submit.request_id.clone(), submit.stage));
+                seen_clone.lock().unwrap().push((
+                    addr.clone(),
+                    submit.request_id.clone(),
+                    submit.stage,
+                    submit.remote_kv.clone(),
+                ));
                 let (tx, rx) = mpsc::channel(8);
                 let rid = submit.request_id.clone();
                 if submit.stage == InferStage::Prefill {
@@ -790,7 +816,9 @@ mod tests {
                             .send(Ok(InferEvent {
                                 request_id: rid,
                                 new_token_ids: text_to_tokens("思考<|close|>think<|sep|>"),
-                                completion: Some(InferCompletion::HandoffComplete),
+                                completion: Some(InferCompletion::HandoffComplete(Some(
+                                    RemoteKvHint::request_handoff("10.0.0.1:50051", "exp-1"),
+                                ))),
                             }))
                             .await;
                     });
@@ -847,12 +875,16 @@ mod tests {
         assert_eq!(content, "你好世界");
         assert_eq!(finish, Some(FinishReason::Eos));
 
-        // Verify same request_id was handed off from P -> D.
+        // Verify same request_id & HandoffComplete -> RemoteKVHint was forwarded from P -> D.
         let calls = seen_submits.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].2, InferStage::Prefill);
         assert_eq!(calls[1].2, InferStage::Decode);
         assert_eq!(calls[0].1, calls[1].1);
+        assert_eq!(
+            calls[1].3,
+            Some(RemoteKvHint::request_handoff("10.0.0.1:50051", "exp-1"))
+        );
 
         // Verify P LoadGuard was dropped BEFORE Decode selection ran!
         assert_eq!(*control.decode_observed_p_load.lock().unwrap(), Some(0));
@@ -864,7 +896,7 @@ mod tests {
 
     #[tokio::test]
     async fn pre_first_token_failure_rotates_request_id_and_retries_on_backup_instance() {
-        let control = Arc::new(FakeControl::new(DeploymentMode::Unified));
+        let control = Arc::new(FakeControl::new(DeploymentMode::Hybrid));
         let attempts = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let attempts_c = attempts.clone();
 
@@ -926,7 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_sequence_and_client_disconnect_cancel_backend_with_zero_leaks() {
-        let control = Arc::new(FakeControl::new(DeploymentMode::Unified));
+        let control = Arc::new(FakeControl::new(DeploymentMode::Hybrid));
         let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
         let cancelled_c = cancelled.clone();
 
@@ -996,7 +1028,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_client_write_timeout_cancels_backend_and_releases_guards() {
-        let control = Arc::new(FakeControl::new(DeploymentMode::Unified));
+        let control = Arc::new(FakeControl::new(DeploymentMode::Hybrid));
         let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
         let cancelled_c = cancelled.clone();
 

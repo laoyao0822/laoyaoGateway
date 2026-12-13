@@ -7,10 +7,10 @@ use laoyao_gateway::control::ModelAssets;
 use laoyao_gateway::protocol::internal::{DeploymentMode, ModelVariant};
 use laoyao_gateway::state::{
     compute_prefix_checkpoints, AssetLoaderFn, AssetSpec, CircuitAcquire, CircuitConfig,
-    CircuitState, FullTopology, GatewayState, IngestOutcome, InstanceRole, InstanceSpec,
-    InstanceStatus, LifecycleState, LogicalModelSpec, ModelAssetStore, PeerGateway, PeerLifecycle,
-    PoolRole, PrefixConfig, QuotaReject, RemoteMetrics, RingConfig, SessionConfig, StateClock,
-    StateConfig, SyncConfig, TopologyEvent,
+    CircuitState, FullTopology, GatewayState, InferLoadPayload, IngestOutcome, InstanceRole,
+    InstanceSpec, InstanceStatus, LifecycleState, LogicalModelSpec, ModelAssetStore, PeerGateway,
+    PeerLifecycle, PoolRole, PrefixConfig, QuotaReject, RemoteMetrics, RingConfig, SessionConfig,
+    StateClock, StateConfig, SyncConfig, TopologyEvent,
 };
 use laoyao_text::{ByteMockTokenizer, KimiK3Template, ModelTextAssets, ParserKind, TokenizerKind};
 
@@ -214,8 +214,9 @@ fn runtime_gap_deltas_avoid_double_counting_and_circuit_handles_cancelled_probe(
         RemoteMetrics {
             running_reqs: 1,
             waiting_reqs: 0,
-            prefill_tokens: 512,
+            active_tokens: 512,
             kv_cache_usage_bps: 4_000,
+            ..Default::default()
         },
         clock.mono_now_ms(),
     );
@@ -321,8 +322,9 @@ async fn pool_load_view_classifies_preferred_fallback_and_quota_enforces_limits(
             RemoteMetrics {
                 running_reqs: i as u32,
                 waiting_reqs: 0,
-                prefill_tokens: 0,
+                active_tokens: 0,
                 kv_cache_usage_bps: 3_000,
+                ..Default::default()
             },
             clock.mono_now_ms(),
         );
@@ -333,8 +335,9 @@ async fn pool_load_view_classifies_preferred_fallback_and_quota_enforces_limits(
             RemoteMetrics {
                 running_reqs: 10,
                 waiting_reqs: 5,
-                prefill_tokens: 0,
+                active_tokens: 0,
                 kv_cache_usage_bps: 9_500,
+                ..Default::default()
             },
             clock.mono_now_ms(),
         );
@@ -589,7 +592,7 @@ async fn real_kimi_k31_pro_deduplicates_assets_across_weight_versions() {
                 instances: vec![make_instance(
                     "p1",
                     "127.0.0.1:50051",
-                    InstanceRole::Unified,
+                    InstanceRole::Hybrid,
                     v1.clone(),
                     InstanceStatus::Serving,
                 )],
@@ -606,4 +609,49 @@ async fn real_kimi_k31_pro_deduplicates_assets_across_weight_versions() {
         &snap.variants[&v1].assets,
         &snap.variants[&v2].assets
     ));
+}
+
+#[test]
+fn infer_load_json_and_hybrid_role_match_laoyao_infer_contract() {
+    let raw = r#"{
+        "version": 42,
+        "timestamp_us": 1700000000000000,
+        "healthy": true,
+        "waiting_requests": 3,
+        "active_requests": 8,
+        "in_flight_steps": 2,
+        "dram_free_pages": 7500,
+        "dram_total_pages": 10000,
+        "dram_used_ratio": 0.25,
+        "domains": [
+            {"domain_id": 0, "active_requests": 4, "active_tokens": 4096, "hbm_free_pages": 3000, "hbm_total_pages": 4000, "hbm_used_ratio": 0.25, "ema_step_latency_us": 12000.5},
+            {"domain_id": 1, "active_requests": 4, "active_tokens": 6144, "hbm_free_pages": 400, "hbm_total_pages": 4000, "hbm_used_ratio": 0.90, "ema_step_latency_us": 24500.2}
+        ]
+    }"#;
+    let payload: InferLoadPayload = serde_json::from_str(raw).unwrap();
+    let rt = laoyao_gateway::state::InstanceRuntime::new();
+    rt.apply_infer_load(&payload, 1000);
+    let view = rt.load_view(1100, 5000);
+    assert!(view.metrics_healthy);
+    assert!(!view.metrics_stale);
+    assert_eq!(view.effective_reqs, 11);
+    assert_eq!(view.effective_tokens, 10_240);
+    assert_eq!(view.kv_cache_usage_bps, 9000);
+    assert_eq!(view.dram_usage_bps, 2500);
+    assert_eq!(view.ema_step_latency_us, 24_500);
+
+    // Unhealthy /load immediately flags metrics_healthy = false.
+    let unhealthy: InferLoadPayload = serde_json::from_str(
+        r#"{"healthy": false, "waiting_requests": 0, "active_requests": 0, "dram_used_ratio": 0.0, "domains": []}"#,
+    )
+    .unwrap();
+    rt.apply_infer_load(&unhealthy, 1200);
+    assert!(!rt.load_view(1200, 5000).metrics_healthy);
+
+    // Corrupted/incomplete /load JSON must fail fast instead of defaulting to healthy & idle.
+    assert!(serde_json::from_str::<InferLoadPayload>("{}").is_err());
+
+    // Role strictly matches laoyaoInfer ("hybrid", no silent legacy alias).
+    assert_eq!(serde_json::from_str::<InstanceRole>("\"hybrid\"").unwrap(), InstanceRole::Hybrid);
+    assert!(serde_json::from_str::<InstanceRole>("\"unified\"").is_err());
 }

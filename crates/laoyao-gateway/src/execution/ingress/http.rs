@@ -88,20 +88,27 @@ async fn dispatch_inference(
         .or(common.session_id)
         .or(common.user);
 
+    let sampling = SamplingParams {
+        max_new_tokens: max_completion_tokens
+            .or(common.max_tokens)
+            .unwrap_or(state.config.default_max_new_tokens),
+        stop: common.stop.map(|s| s.into_vec()).unwrap_or_default(),
+        stop_token_ids: common.stop_token_ids.unwrap_or_default(),
+        temperature: common.temperature,
+        top_p: common.top_p,
+        top_k: common.top_k,
+        seed: common.seed,
+    };
+    if let Err(err) = sampling.validate() {
+        return error_into_response(err);
+    }
+
     let req = InferenceRequest {
         logical_model: model,
         explicit_version: header_str(&headers, "x-model-version"),
         session_id,
         input,
-        sampling: SamplingParams {
-            max_new_tokens: max_completion_tokens
-                .or(common.max_tokens)
-                .unwrap_or(state.config.default_max_new_tokens),
-            stop: common.stop.map(|s| s.into_vec()).unwrap_or_default(),
-            stop_token_ids: common.stop_token_ids.unwrap_or_default(),
-            temperature: common.temperature,
-            top_p: common.top_p,
-        },
+        sampling,
         stream,
         include_usage,
     };

@@ -25,7 +25,7 @@ flowchart TD
 
 | 分组 | 字段 | 写入方与语义 |
 | --- | --- | --- |
-| **旁路真实指标** | `remote_running_reqs`, `remote_waiting_reqs`, `remote_prefill_tokens`, `kv_cache_usage_bps` (`0..=10000`), `metrics_updated_mono_ms`, `metrics_healthy` | `workers/metrics_poller` 周期覆写；连续拉取失败时置 `metrics_healthy = false`；超时未更新则判定为 `stale` |
+| **旁路真实指标** | `remote_running_reqs`, `remote_waiting_reqs`, `remote_active_tokens`, `kv_cache_usage_bps` (`0..=10000`, 多 DP 域 HBM 最大水位), `dram_usage_bps` (`0..=10000`), `ema_step_latency_us` (多 DP 域最大步延迟), `metrics_updated_mono_ms`, `metrics_healthy` | `workers/metrics_poller` 周期拉取 `laoyaoInfer` `GET /load` JSON 覆写；`healthy=false` 或拉取失败时置 `metrics_healthy = false`；超时未更新则判定为 `stale` |
 | **间隙增量（防重）** | `delta_since_poll_reqs`, `delta_since_poll_tokens` | 请求进入时由 `LoadGuard` 递增；每次成功写入旁路指标时原子归零（仅清拉取前累计增量） |
 | **持续在途总量** | `local_inflight_reqs`, `local_inflight_tokens` | 由 `LoadGuard` 成对增减，旁路指标缺失或 `stale` 时作为独立回退口径 |
 | **受控熔断态** | `circuit_state`, `consecutive_failures`, `open_until_mono_ms`, `half_open_probe_inflight` | 仅通过受控方法读写（见下方状态机） |
@@ -33,7 +33,7 @@ flowchart TD
 ### 实时负载读取口径（`InstanceLoadView`）
 
 调用 `runtime.load_view(now_mono_ms, stale_threshold_ms)` 一次性读出结构化快照供 `control/` 打分（不限定打分公式，支持多策略自定义权重）：
-- **旁路指标新鲜且健康**：`effective_reqs = remote_running + remote_waiting + delta_since_poll_reqs`，`effective_tokens = remote_prefill_tokens + delta_since_poll_tokens`，附带 `kv_cache_usage_bps`；
+- **旁路指标新鲜且健康**：`effective_reqs = remote_running + remote_waiting + delta_since_poll_reqs`，`effective_tokens = remote_active_tokens + delta_since_poll_tokens`，附带 `kv_cache_usage_bps`（HBM）、`dram_usage_bps` 与 `ema_step_latency_us`；
 - **旁路指标缺失或过期（stale）**：降级为 `local_inflight_reqs` 与 `local_inflight_tokens`，标记 `metrics_stale = true` 供策略降权处理。
 
 ### 受控熔断状态机

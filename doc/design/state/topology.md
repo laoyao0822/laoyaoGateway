@@ -32,7 +32,7 @@ flowchart LR
 | 规格对象 | 关键字段 | 语义说明 |
 | --- | --- | --- |
 | `LogicalModelSpec` | `logical_model`, `default_variant`, `weights: Vec<(ModelVariant, u32)>`, `allow_explicit_version`, `asset_spec`, `created` | 描述逻辑模型的灰度权重与版本路由规则 |
-| `InstanceSpec` | `instance_id`, `grpc_addr`, `metrics_addr`, `role(Prefill/Decode/Unified)`, `variant`, `status(Starting/Serving/Draining)`, `weight`, `kv_page_size` | 单个 `laoyaoInfer` 实例注册信息 |
+| `InstanceSpec` | `instance_id`, `grpc_addr`, `metrics_addr`, `role(Prefill/Decode/Hybrid)`, `variant`, `status(Starting/Serving/Draining)`, `weight`, `kv_page_size` | 单个 `laoyaoInfer` 实例注册信息 |
 | `PeerGatewaySpec` | `node_id`, `sync_grpc_addr`, `lifecycle`, `started_at_ms` | 集群内其他在线 Gateway 节点（供 `peer_sync` 与动态配额分摊） |
 
 ### 读侧不可变快照（`snapshot.rs`）
@@ -41,7 +41,7 @@ flowchart LR
 | --- | --- | --- |
 | `ClusterSnapshot` | `revision`, `models`, `variants`, `all_instances`, `peers` | 发布后完全只读；`etcd` 失联时始终保留最后一份有效快照继续服务 |
 | `LogicalModelRoute` | `logical_model`, `default_variant`, `weighted_variants`, `allow_explicit_version`, `created` | 仅包含有效路由；无可用实例池的版本不阻断其他版本 |
-| `VariantPool` | `variant`, `mode(Unified/Disaggregated)`, `prefills: Vec<InstanceEntry>`, `decodes: Vec<InstanceEntry>`, `assets: Arc<ModelAssets>`, `kv_page_size` | `prefills`/`decodes` **严格只收编 `Serving` 实例**，按 `instance_id` 排序；`Draining` 与 `Starting` 绝不进入新请求池 |
+| `VariantPool` | `variant`, `mode(Hybrid/Disaggregated)`, `prefills: Vec<InstanceEntry>`, `decodes: Vec<InstanceEntry>`, `assets: Arc<ModelAssets>`, `kv_page_size` | `prefills`/`decodes` **严格只收编 `Serving` 实例**，按 `instance_id` 排序；`Draining` 与 `Starting` 绝不进入新请求池 |
 | `InstanceEntry` | `instance_id`, `grpc_addr`, `metrics_addr`, `role`, `status`, `weight`, `runtime: Arc<InstanceRuntime>` | 内嵌运行态软状态引用，支持热路径直接原子读取 |
 
 > `all_instances` 同时保留 `Serving` 与 `Draining` 实例，供 `workers/metrics_poller` 持续拉取在途水位；但新流量路由只能从 `VariantPool.prefills` / `decodes` 中选取。

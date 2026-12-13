@@ -18,7 +18,7 @@ flowchart TD
     Pipeline -->|"准入 · 定版本 · 选 P/D · 报结果"| Control["control/ (控制层)"]
     Pipeline -->|"只读模型资产"| State["state/ (数据层)"]
     Pipeline -->|"PREFILL / DECODE 指令"| Transport["Transport (gRPC 连接池与双向流)"]
-    Transport -->|"RequestService/Run"| Infer["laoyaoInfer (P / D / Unified)"]
+    Transport -->|"RequestService/Run"| Infer["laoyaoInfer (P / D / Hybrid)"]
 ```
 
 ## 内部模块分工
@@ -26,7 +26,7 @@ flowchart TD
 | 子模块 | 面对对象 | 职责范围 | 详细设计 |
 | --- | --- | --- | --- |
 | **Ingress** | 外部客户端 | HTTP/SSE 接入、显式 API Key 鉴权、外部协议与内部模型互转、断连感知与背压 | [Ingress 设计](ingress.md) |
-| **Pipeline** | `control/`、`laoyao-text`、`Transport` | 单请求上下文、CPU 池编码调度、Unified 与 P→D 交接编排、出口流式状态机、首包前重试 | [Pipeline 设计](pipeline.md) |
+| **Pipeline** | `control/`、`laoyao-text`、`Transport` | 单请求上下文、CPU 池编码调度、Hybrid 与 P→D 交接编排、出口流式状态机、首包前重试 | [Pipeline 设计](pipeline.md) |
 | **Transport** | `laoyaoInfer` 实例 | 每实例轻量 HTTP/2 连接池、Keepalive、`RequestService/Run` 双向流与断连取消 | [Transport 设计](transport.md) |
 
 ## 线程域与通道解耦
@@ -56,7 +56,7 @@ flowchart TD
 | 调用接口 | 语义 |
 | --- | --- |
 | `control::admit_and_resolve_variant(req_meta)` | 校验准入并锁定 `ModelVariant(model, weight_version)`，返回 `AdmissionPermit` 与只读模型资产引用 |
-| `control::select_prefill(variant, session_id, prefix_tokens, excluded)` | 选定健康 Prefill（或 Unified）实例并返回带 `LoadGuard` 的目标句柄 |
+| `control::select_prefill(variant, session_id, prefix_tokens, excluded)` | 选定健康 Prefill（或 Hybrid）实例并返回带 `LoadGuard`（及可选 `RemoteKvHint`）的目标句柄 |
 | `control::select_decode(variant, ctx_len, excluded)` | 在同一 `ModelVariant` 内选定健康 Decode 实例并返回带 `LoadGuard` 的目标句柄 |
 | `control::report_outcome(instance_id, outcome)` | 上报请求成功、可重试故障或取消，驱动熔断与重试决策 |
 | `control::is_ready()` / `list_available_models()` | 支撑 `/ready` 探针与 `/v1/models` 动态查询 |
