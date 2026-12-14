@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -183,8 +182,7 @@ async fn poller_scrapes_real_http_load_and_handles_unhealthy_threshold() {
 
     let state = make_state("gw-1", 1, 64);
     let v1 = variant("kimi", "v1");
-    let mut assets = HashMap::new();
-    assets.insert(v1.clone(), AssetSpec::new("/models/kimi"));
+    let assets = vec![(v1.clone(), AssetSpec::new("/models/kimi"))];
 
     state
         .replace_topology(
@@ -450,8 +448,7 @@ async fn background_workers_warmup_prometheus_metrics_and_graceful_drain() {
 
     let state = make_state("gw-1", 1, 16);
     let v1 = variant("kimi", "v1");
-    let mut assets = HashMap::new();
-    assets.insert(v1.clone(), AssetSpec::new("/models/kimi"));
+    let assets = vec![(v1.clone(), AssetSpec::new("/models/kimi"))];
 
     let discovery = Arc::new(StaticTopologySource::from_topology(FullTopology {
         routes: vec![LogicalModelSpec {

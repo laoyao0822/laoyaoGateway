@@ -12,7 +12,7 @@ pub struct LogicalModelSpec {
     pub default_variant: ModelVariant,
     pub weighted_variants: Vec<(ModelVariant, u32)>,
     pub allow_explicit_version: bool,
-    pub variant_assets: HashMap<ModelVariant, AssetSpec>,
+    pub variant_assets: Vec<(ModelVariant, AssetSpec)>,
     pub created: u64,
 }
 

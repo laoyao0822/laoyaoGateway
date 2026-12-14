@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -85,12 +84,11 @@ async fn topology_monotonic_rev_singleflight_partial_fault_isolation_and_removed
 
     // Two weight versions share one AssetSpec -> singleflight loads it only once.
     let shared_spec = AssetSpec::new("/models/kimi");
-    let mut kimi_assets = HashMap::new();
-    kimi_assets.insert(v1.clone(), shared_spec.clone());
-    kimi_assets.insert(v2.clone(), shared_spec.clone());
-
-    let mut bad_assets = HashMap::new();
-    bad_assets.insert(broken_v.clone(), AssetSpec::new("/models/broken-dir"));
+    let kimi_assets = vec![
+        (v1.clone(), shared_spec.clone()),
+        (v2.clone(), shared_spec.clone()),
+    ];
+    let bad_assets = vec![(broken_v.clone(), AssetSpec::new("/models/broken-dir"))];
 
     let full = FullTopology {
         routes: vec![
@@ -286,8 +284,7 @@ async fn pool_load_view_classifies_preferred_fallback_and_quota_enforces_limits(
         ModelAssetStore::with_loader(mock_loader(Arc::new(AtomicUsize::new(0)))),
     );
     let v1 = variant("kimi", "v1");
-    let mut assets = HashMap::new();
-    assets.insert(v1.clone(), AssetSpec::new("/models/kimi"));
+    let assets = vec![(v1.clone(), AssetSpec::new("/models/kimi"))];
 
     let mut instances = Vec::new();
     for i in 0..10 {
@@ -575,9 +572,7 @@ async fn real_kimi_k31_pro_deduplicates_assets_across_weight_versions() {
     let v1 = variant("kimi-k3.1-pro", "v1");
     let v2 = variant("kimi-k3.1-pro", "v2");
     let spec = AssetSpec::new(dir);
-    let mut map = HashMap::new();
-    map.insert(v1.clone(), spec.clone());
-    map.insert(v2.clone(), spec);
+    let map = vec![(v1.clone(), spec.clone()), (v2.clone(), spec)];
 
     let rep = state
         .replace_topology(
@@ -656,4 +651,19 @@ fn infer_load_json_and_hybrid_role_match_laoyao_infer_contract() {
     // Role strictly matches laoyaoInfer ("hybrid", no silent legacy alias).
     assert_eq!(serde_json::from_str::<InstanceRole>("\"hybrid\"").unwrap(), InstanceRole::Hybrid);
     assert!(serde_json::from_str::<InstanceRole>("\"unified\"").is_err());
+
+    // LogicalModelSpec round-trips cleanly through JSON for etcd /routes/ interoperability.
+    let v1 = variant("kimi", "v1");
+    let route = LogicalModelSpec {
+        logical_model: "kimi".into(),
+        default_variant: v1.clone(),
+        weighted_variants: vec![(v1.clone(), 100)],
+        allow_explicit_version: true,
+        variant_assets: vec![(v1.clone(), AssetSpec::new("/models/kimi"))],
+        created: 1700000000,
+    };
+    let encoded = serde_json::to_vec(&route).expect("LogicalModelSpec must serialize to JSON");
+    let decoded: LogicalModelSpec = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.logical_model, "kimi");
+    assert_eq!(decoded.variant_assets.len(), 1);
 }

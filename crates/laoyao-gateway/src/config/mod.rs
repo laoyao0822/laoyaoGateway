@@ -250,7 +250,7 @@ impl StaticTopologyConfig {
         let mut routes = Vec::with_capacity(self.routes.len());
         for r in &self.routes {
             let mut weighted_variants = Vec::with_capacity(r.variants.len());
-            let mut variant_assets = HashMap::with_capacity(r.variants.len());
+            let mut variant_assets = Vec::with_capacity(r.variants.len());
             let mut default_variant = None;
 
             for v in &r.variants {
@@ -265,7 +265,7 @@ impl StaticTopologyConfig {
                 weighted_variants.push((mv.clone(), v.weight));
                 let mut spec = AssetSpec::new(v.model_dir.clone());
                 spec.asset_revision = v.asset_revision;
-                variant_assets.insert(mv, spec);
+                variant_assets.push((mv, spec));
             }
 
             let default_variant = default_variant.ok_or_else(|| {

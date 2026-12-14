@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -85,7 +84,7 @@ fn make_spec(
     }
 }
 
-fn make_asset_map(variants: &[ModelVariant]) -> HashMap<ModelVariant, AssetSpec> {
+fn make_asset_map(variants: &[ModelVariant]) -> Vec<(ModelVariant, AssetSpec)> {
     variants
         .iter()
         .map(|v| (v.clone(), AssetSpec::new(format!("/models/{}", v.model_id))))
