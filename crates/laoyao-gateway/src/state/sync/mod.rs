@@ -190,16 +190,56 @@ impl SyncHub {
         outcome
     }
 
+    /// Advance a peer's cursor after out-of-band snapshot recovery so healed gaps stop re-triggering.
+    pub fn advance_peer_cursor(&self, origin_node_id: &str, boot_epoch: u64, seq: u64) {
+        if origin_node_id == self.node_id {
+            return;
+        }
+        let mut cursors = self.peer_cursors.write().unwrap();
+        match cursors.get_mut(origin_node_id) {
+            Some(cur) if cur.boot_epoch == boot_epoch => {
+                cur.last_seen_seq = cur.last_seen_seq.max(seq);
+            }
+            _ => {
+                cursors.insert(
+                    origin_node_id.to_string(),
+                    PeerCursor {
+                        boot_epoch,
+                        last_seen_seq: seq,
+                    },
+                );
+            }
+        }
+    }
+
     pub fn export_snapshots(
         &self,
         domain_filter: Option<&[String]>,
         clock: ClockSnapshot,
     ) -> Vec<SnapshotChunk> {
+        self.export_snapshots_with_chunk_size(
+            domain_filter,
+            clock,
+            self.config.snapshot_chunk_records,
+        )
+    }
+
+    pub fn export_snapshots_with_chunk_size(
+        &self,
+        domain_filter: Option<&[String]>,
+        clock: ClockSnapshot,
+        chunk_size: usize,
+    ) -> Vec<SnapshotChunk> {
+        let size = if chunk_size == 0 {
+            self.config.snapshot_chunk_records
+        } else {
+            chunk_size
+        };
         let domains = self.domains.read().unwrap().clone();
         let mut chunks = Vec::new();
         for domain in domains {
             if domain_filter.map_or(true, |f| f.iter().any(|id| id == domain.domain_id())) {
-                chunks.extend(domain.export_snapshot(clock, self.config.snapshot_chunk_records));
+                chunks.extend(domain.export_snapshot(clock, size));
             }
         }
         chunks

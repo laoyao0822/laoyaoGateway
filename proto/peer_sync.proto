@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package laoyao.sync.v1;
+
+// Domain-agnostic replicated soft-state record (Session, Prefix, or future SyncDomains).
+message SyncRecord {
+  string domain_id = 1;
+  bytes key = 2;
+  bytes value = 3;
+  uint64 wall_ts_ms = 4;
+  uint64 node_hash = 5;
+  uint64 remaining_ttl_ms = 6;
+}
+
+message DeltaBatch {
+  string origin_node_id = 1;
+  uint64 boot_epoch = 2;
+  uint64 seq = 3;
+  repeated SyncRecord records = 4;
+}
+
+message DeltaAck {
+  string origin_node_id = 1;
+  uint64 boot_epoch = 2;
+  uint64 acked_seq = 3;
+  // Non-zero when receiver detected a sequence gap and needs catch-up from this seq.
+  uint64 expected_next_seq = 4;
+}
+
+message PullDeltasRequest {
+  uint64 boot_epoch = 1;
+  uint64 from_seq = 2;
+}
+
+message PullSnapshotRequest {
+  // Empty means export all registered SyncDomains.
+  repeated string domains = 1;
+  uint32 chunk_size = 2;
+}
+
+message SnapshotChunk {
+  string domain_id = 1;
+  uint64 chunk_index = 2;
+  bool is_last_for_domain = 3;
+  repeated SyncRecord records = 4;
+}
+
+service PeerSyncService {
+  rpc StreamDeltas(stream DeltaBatch) returns (stream DeltaAck);
+  rpc PullDeltas(PullDeltasRequest) returns (stream DeltaBatch);
+  rpc PullSnapshot(PullSnapshotRequest) returns (stream SnapshotChunk);
+}

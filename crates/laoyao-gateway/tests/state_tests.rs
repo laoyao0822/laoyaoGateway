@@ -58,6 +58,7 @@ fn make_instance(
         grpc_addr: addr.into(),
         metrics_addr: Some(format!("{addr}/metrics")),
         transfer_addr: None,
+        node_id: None,
         role,
         variant: v,
         status,

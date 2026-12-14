@@ -1,9 +1,14 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let proto_file = "../../proto/request_service.proto";
-    println!("cargo:rerun-if-changed={proto_file}");
+    let protos = [
+        "../../proto/request_service.proto",
+        "../../proto/peer_sync.proto",
+    ];
+    for p in &protos {
+        println!("cargo:rerun-if-changed={p}");
+    }
     tonic_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile_protos(&[proto_file], &["../../proto"])?;
+        .compile_protos(&protos, &["../../proto"])?;
     Ok(())
 }

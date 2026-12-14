@@ -47,6 +47,7 @@ pub struct InstanceEntry {
     pub grpc_addr: String,
     pub metrics_addr: Option<String>,
     pub transfer_addr: Option<String>,
+    pub node_id: Option<String>,
     pub role: InstanceRole,
     pub variant: ModelVariant,
     pub status: InstanceStatus,

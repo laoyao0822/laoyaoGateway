@@ -23,6 +23,8 @@ pub struct InstanceSpec {
     pub metrics_addr: Option<String>,
     #[serde(default)]
     pub transfer_addr: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
     pub role: InstanceRole,
     pub variant: ModelVariant,
     pub status: InstanceStatus,

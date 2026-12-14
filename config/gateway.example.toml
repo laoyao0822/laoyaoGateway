@@ -1,0 +1,90 @@
+# laoyaoGateway configuration example
+# Launch: laoyao-gateway --config config/gateway.example.toml
+
+node_id = "gw-1"
+listen_addr = "0.0.0.0:8080"
+# Optional dedicated internal ops port for /health, /ready, /metrics.
+# When omitted, /metrics is served on listen_addr without API key auth.
+admin_listen_addr = "127.0.0.1:9091"
+# Internal gRPC port for multi-gateway PeerSyncService (omit for standalone single-gateway).
+peer_sync_listen_addr = "0.0.0.0:9100"
+peer_sync_advertise_addr = "127.0.0.1:9100"
+
+# Override in production via env LAOYAO_GATEWAY_API_KEYS="key1,key2"
+api_keys = ["sk-laoyao-dev-key"]
+
+# --- Topology mode A: local static topology (no etcd required) ---
+[topology]
+mode = "static"
+
+[[topology.routes]]
+logical_model = "kimi-k3.1-pro"
+default_weight_version = "v1"
+allow_explicit_version = true
+created = 1734000000
+
+[[topology.routes.variants]]
+model_id = "kimi-k3.1-pro"
+weight_version = "v1"
+kv_compat_id = "kimi-k3.1-pro-v1"
+weight = 100
+model_dir = "/root/learn/models/Kimi-K3.1-Pro"
+
+[[topology.instances]]
+instance_id = "infer-hybrid-0"
+grpc_addr = "127.0.0.1:50051"
+metrics_addr = "127.0.0.1:9090"
+role = "hybrid"
+model_id = "kimi-k3.1-pro"
+weight_version = "v1"
+kv_compat_id = "kimi-k3.1-pro-v1"
+weight = 100
+kv_page_size = 64
+
+# --- Topology mode B: production 3-node etcd + laoyaoDaemon ---
+# [topology]
+# mode = "etcd"
+# endpoints = ["http://10.0.0.11:2379", "http://10.0.0.12:2379", "http://10.0.0.13:2379"]
+# key_prefix = "/laoyao"
+# lease_ttl_secs = 10
+# connect_timeout_ms = 3000
+
+[limits]
+cluster_max_global_inflight = 4096
+default_cluster_model_inflight = 0
+default_cluster_variant_inflight = 0
+min_local_inflight = 1
+default_max_new_tokens = 1024
+
+[routing]
+metrics_stale_ms = 5000
+sample_size = 2
+default_prefill_strategy = "composite"
+default_decode_strategy = "kv_latency_p2c"
+circuit_failure_threshold = 3
+circuit_open_duration_ms = 15000
+retry_budget_enabled = true
+retry_budget_max_ratio_pct = 20
+retry_budget_min_per_window = 5
+
+[execution]
+text_cpu_threads = 4
+text_max_queued_jobs = 256
+max_pre_first_token_retries = 2
+event_channel_capacity = 64
+slow_client_write_timeout_ms = 30000
+grpc_connect_timeout_ms = 3000
+grpc_keepalive_interval_ms = 10000
+grpc_keepalive_timeout_ms = 5000
+
+[workers]
+poll_interval_ms = 250
+poll_timeout_ms = 200
+poll_max_concurrency = 64
+poll_unhealthy_threshold = 3
+peer_sync_flush_interval_ms = 15
+peer_sync_max_batch_records = 512
+peer_sync_bootstrap_timeout_ms = 500
+peer_sync_snapshot_chunk_size = 256
+gc_interval_ms = 15000
+graceful_shutdown_timeout_ms = 30000

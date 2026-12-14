@@ -76,6 +76,7 @@ fn make_spec(
         grpc_addr: addr.into(),
         metrics_addr: Some(format!("http://{addr}/load")),
         transfer_addr: transfer_addr.map(Into::into),
+        node_id: None,
         role,
         variant,
         status: InstanceStatus::Serving,

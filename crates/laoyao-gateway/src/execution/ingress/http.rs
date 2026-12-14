@@ -54,8 +54,7 @@ pub fn build_router(state: Arc<IngressState>) -> Router {
 
     let ops = Router::new()
         .route("/health", get(handle_health))
-        .route("/ready", get(handle_ready))
-        .route("/metrics", get(handle_metrics));
+        .route("/ready", get(handle_ready));
 
     Router::new()
         .merge(business)
@@ -269,8 +268,4 @@ async fn handle_ready(State(state): State<Arc<IngressState>>) -> Response {
         )
             .into_response()
     }
-}
-
-async fn handle_metrics() -> Response {
-    (StatusCode::OK, "# laoyaoGateway metrics placeholder\n").into_response()
 }

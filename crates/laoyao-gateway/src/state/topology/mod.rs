@@ -147,6 +147,7 @@ impl TopologyStore {
                 grpc_addr: spec.grpc_addr.clone(),
                 metrics_addr: spec.metrics_addr.clone(),
                 transfer_addr: spec.transfer_addr.clone(),
+                node_id: spec.node_id.clone(),
                 role: spec.role,
                 variant: spec.variant.clone(),
                 status: spec.status,
