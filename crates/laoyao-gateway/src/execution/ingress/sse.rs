@@ -46,6 +46,12 @@ enum SseFormat {
     Completion,
 }
 
+enum PendingTail {
+    None,
+    Usage(Usage),
+    Done,
+}
+
 struct OpenAiSseStream {
     id: String,
     model: String,
@@ -54,31 +60,39 @@ struct OpenAiSseStream {
     rx: mpsc::Receiver<StreamEvent>,
     format: SseFormat,
     pending_usage: Option<Usage>,
-    pending_done: bool,
+    pending_tail: PendingTail,
     finished: bool,
     guard: DisconnectCancelGuard,
 }
 
 impl OpenAiSseStream {
-    fn chat_chunk(&self, delta: ChatChunkDelta, finish_reason: Option<String>, usage: Option<Usage>) -> String {
+    fn chat_chunk(
+        &self,
+        choices: Vec<ChatChunkChoice>,
+        usage: Option<Usage>,
+    ) -> String {
         let chunk = ChatCompletionChunk {
             id: self.id.clone(),
             object: "chat.completion.chunk".into(),
             created: self.created,
             model: self.model.clone(),
-            choices: vec![ChatChunkChoice { index: 0, delta, finish_reason }],
+            choices,
             usage,
         };
         serde_json::to_string(&chunk).unwrap_or_default()
     }
 
-    fn completion_chunk(&self, text: String, finish_reason: Option<String>, usage: Option<Usage>) -> String {
+    fn completion_chunk(
+        &self,
+        choices: Vec<CompletionChoice>,
+        usage: Option<Usage>,
+    ) -> String {
         let chunk = CompletionResponse {
             id: self.id.clone(),
             object: "text_completion".into(),
             created: self.created,
             model: self.model.clone(),
-            choices: vec![CompletionChoice { index: 0, text, finish_reason }],
+            choices,
             usage,
         };
         serde_json::to_string(&chunk).unwrap_or_default()
@@ -99,8 +113,17 @@ impl Stream for OpenAiSseStream {
         if this.finished {
             return Poll::Ready(None);
         }
-        if this.pending_done {
-            return this.emit_done();
+        match std::mem::replace(&mut this.pending_tail, PendingTail::None) {
+            PendingTail::Usage(u) => {
+                this.pending_tail = PendingTail::Done;
+                let data = match this.format {
+                    SseFormat::Chat { .. } => this.chat_chunk(Vec::new(), Some(u)),
+                    SseFormat::Completion => this.completion_chunk(Vec::new(), Some(u)),
+                };
+                return Poll::Ready(Some(Ok(Event::default().data(data))));
+            }
+            PendingTail::Done => return this.emit_done(),
+            PendingTail::None => {}
         }
 
         loop {
@@ -109,19 +132,35 @@ impl Stream for OpenAiSseStream {
                 Poll::Ready(None) => return this.emit_done(),
                 Poll::Ready(Some(StreamEvent::Usage(u))) => this.pending_usage = Some(u),
                 Poll::Ready(Some(StreamEvent::Error(err))) => {
-                    this.finished = true;
-                    this.guard.disarm();
+                    // Standard OpenAI SSE terminal error chunk followed by `[DONE]`.
+                    this.pending_tail = PendingTail::Done;
                     let body = serde_json::to_string(&OpenAiErrorResponse::from(&err)).unwrap_or_default();
-                    return Poll::Ready(Some(Ok(Event::default().event("error").data(body))));
+                    return Poll::Ready(Some(Ok(Event::default().data(body))));
                 }
                 Poll::Ready(Some(StreamEvent::Finish(reason))) => {
-                    let usage = this.include_usage.then(|| this.pending_usage.take()).flatten();
                     let fr = Some(reason.as_openai_str().to_string());
                     let data = match this.format {
-                        SseFormat::Chat { .. } => this.chat_chunk(ChatChunkDelta::default(), fr, usage),
-                        SseFormat::Completion => this.completion_chunk(String::new(), fr, usage),
+                        SseFormat::Chat { .. } => this.chat_chunk(
+                            vec![ChatChunkChoice {
+                                index: 0,
+                                delta: ChatChunkDelta::default(),
+                                finish_reason: fr,
+                            }],
+                            None,
+                        ),
+                        SseFormat::Completion => this.completion_chunk(
+                            vec![CompletionChoice {
+                                index: 0,
+                                text: String::new(),
+                                finish_reason: fr,
+                            }],
+                            None,
+                        ),
                     };
-                    this.pending_done = true;
+                    this.pending_tail = match this.include_usage.then(|| this.pending_usage.take()).flatten() {
+                        Some(u) => PendingTail::Usage(u),
+                        None => PendingTail::Done,
+                    };
                     return Poll::Ready(Some(Ok(Event::default().data(data))));
                 }
                 Poll::Ready(Some(ev)) => match &mut this.format {
@@ -148,11 +187,18 @@ impl Stream for OpenAiSseStream {
                             },
                             _ => continue,
                         };
-                        return Poll::Ready(Some(Ok(Event::default().data(this.chat_chunk(delta, None, None)))));
+                        let data = this.chat_chunk(
+                            vec![ChatChunkChoice { index: 0, delta, finish_reason: None }],
+                            None,
+                        );
+                        return Poll::Ready(Some(Ok(Event::default().data(data))));
                     }
                     SseFormat::Completion => match ev {
                         StreamEvent::ContentDelta(text) | StreamEvent::ReasoningDelta(text) => {
-                            let data = this.completion_chunk(text, None, None);
+                            let data = this.completion_chunk(
+                                vec![CompletionChoice { index: 0, text, finish_reason: None }],
+                                None,
+                            );
                             return Poll::Ready(Some(Ok(Event::default().data(data))));
                         }
                         _ => continue,
@@ -177,7 +223,7 @@ pub fn sse_response(
         rx: started.events,
         format: if is_chat { SseFormat::Chat { sent_role: false } } else { SseFormat::Completion },
         pending_usage: None,
-        pending_done: false,
+        pending_tail: PendingTail::None,
         finished: false,
         guard: DisconnectCancelGuard::new(cancel_token),
     };

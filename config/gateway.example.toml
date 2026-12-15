@@ -68,6 +68,9 @@ retry_budget_max_ratio_pct = 20
 retry_budget_min_per_window = 5
 
 [execution]
+max_request_body_bytes = 33554432
+session_headers = ["x-session-id", "session_id", "x-conversation-id", "conversation_id", "x-claude-code-session-id"]
+session_fallback_to_user = true
 text_cpu_threads = 4
 text_max_queued_jobs = 256
 max_pre_first_token_retries = 2

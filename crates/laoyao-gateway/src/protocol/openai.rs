@@ -25,6 +25,83 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenAiContentPart {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum OpenAiMessageContent {
+    Text(String),
+    Parts(Vec<OpenAiContentPart>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenAiChatMessage {
+    pub role: String,
+    #[serde(default)]
+    pub content: Option<OpenAiMessageContent>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<Value>>,
+}
+
+impl OpenAiChatMessage {
+    pub fn into_internal(self) -> Result<ChatMessage, GatewayError> {
+        let content = match self.content {
+            None => None,
+            Some(OpenAiMessageContent::Text(s)) => Some(s),
+            Some(OpenAiMessageContent::Parts(parts)) => {
+                let mut texts = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part.kind.as_str() {
+                        "text" | "input_text" | "output_text" => {
+                            if let Some(t) = part.text {
+                                texts.push(t);
+                            }
+                        }
+                        other => {
+                            return Err(GatewayError::InvalidRequest(format!(
+                                "unsupported message content part type '{other}'"
+                            )));
+                        }
+                    }
+                }
+                (!texts.is_empty()).then(|| texts.join("\n"))
+            }
+        };
+        Ok(ChatMessage {
+            role: self.role,
+            content,
+            reasoning_content: self.reasoning_content,
+            name: self.name,
+            tool_call_id: self.tool_call_id,
+            tool_calls: self.tool_calls,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThinkingParam {
+    #[serde(rename = "type")]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ChatTemplateKwargs {
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct CommonRequestParams {
     #[serde(default)]
@@ -49,18 +126,56 @@ pub struct CommonRequestParams {
     pub user: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub prompt_cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionRequest {
     pub model: String,
-    pub messages: Vec<ChatMessage>,
+    pub messages: Vec<OpenAiChatMessage>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
     pub max_completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub thinking: Option<ThinkingParam>,
+    #[serde(default)]
+    pub chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(flatten)]
     pub common: CommonRequestParams,
+}
+
+impl ChatCompletionRequest {
+    /// Resolve per-request thinking override:
+    /// `thinking.type` > `chat_template_kwargs.enable_thinking` > `reasoning_effort` > model default.
+    pub fn resolve_thinking_override(&self) -> Result<Option<bool>, GatewayError> {
+        if let Some(ref t) = self.thinking {
+            return match t.kind.trim().to_ascii_lowercase().as_str() {
+                "enabled" => Ok(Some(true)),
+                "disabled" => Ok(Some(false)),
+                other => Err(GatewayError::InvalidRequest(format!(
+                    "invalid thinking.type '{other}' (expected 'enabled' or 'disabled')"
+                ))),
+            };
+        }
+        if let Some(b) = self
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.enable_thinking)
+        {
+            return Ok(Some(b));
+        }
+        if let Some(ref effort) = self.reasoning_effort {
+            let e = effort.trim().to_ascii_lowercase();
+            if !e.is_empty() {
+                return Ok(Some(e != "none"));
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -77,7 +192,7 @@ pub struct TokenizeHttpRequest {
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
-    pub messages: Option<Vec<ChatMessage>>,
+    pub messages: Option<Vec<OpenAiChatMessage>>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
     #[serde(default)]

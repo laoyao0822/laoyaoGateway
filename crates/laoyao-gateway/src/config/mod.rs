@@ -12,7 +12,9 @@ use crate::control::resilience::{ResilienceConfig, RetryBudgetConfig};
 use crate::control::routing::RoutingConfig;
 use crate::control::strategy::{DecodeStrategyKind, PrefillStrategyKind, StrategyConfig};
 use crate::control::ControlConfig;
-use crate::execution::ingress::IngressConfig;
+use crate::execution::ingress::{
+    default_session_headers, IngressConfig, DEFAULT_MAX_REQUEST_BODY_BYTES,
+};
 use crate::execution::pipeline::{PipelineConfig, TextRunnerConfig};
 use crate::execution::transport::TransportConfig;
 use crate::protocol::internal::ModelVariant;
@@ -188,6 +190,9 @@ impl Default for RoutingTuningConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ExecutionTuningConfig {
+    pub max_request_body_bytes: usize,
+    pub session_headers: Vec<String>,
+    pub session_fallback_to_user: bool,
     pub text_cpu_threads: usize,
     pub text_max_queued_jobs: usize,
     pub max_pre_first_token_retries: usize,
@@ -201,6 +206,9 @@ pub struct ExecutionTuningConfig {
 impl Default for ExecutionTuningConfig {
     fn default() -> Self {
         Self {
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            session_headers: default_session_headers(),
+            session_fallback_to_user: true,
             text_cpu_threads: 4,
             text_max_queued_jobs: 256,
             max_pre_first_token_retries: 2,
@@ -435,6 +443,9 @@ impl GatewayConfig {
     pub fn to_ingress_config(&self) -> IngressConfig {
         IngressConfig {
             default_max_new_tokens: self.limits.default_max_new_tokens,
+            max_request_body_bytes: self.execution.max_request_body_bytes,
+            session_headers: self.execution.session_headers.clone(),
+            session_fallback_to_user: self.execution.session_fallback_to_user,
         }
     }
 }

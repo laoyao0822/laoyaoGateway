@@ -113,8 +113,13 @@ impl ChatTemplateEngine for KimiK3Template {
 
         for msg in messages {
             match msg.role.as_str() {
-                "system" | "user" => {
-                    let mut attrs = vec![("role", msg.role.as_str())];
+                "system" | "developer" | "user" => {
+                    let wire_role = if msg.role == "developer" {
+                        "system"
+                    } else {
+                        msg.role.as_str()
+                    };
+                    let mut attrs = vec![("role", wire_role)];
                     if let Some(name) = msg.name.as_deref() {
                         attrs.push(("name", name));
                     }
@@ -129,7 +134,11 @@ impl ChatTemplateEngine for KimiK3Template {
                         attrs.push(("name", name));
                     }
                     Self::push_open(&mut out, "message", &attrs);
-                    if opts.thinking {
+                    let has_reasoning = msg
+                        .reasoning_content
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty());
+                    if opts.thinking || has_reasoning {
                         Self::push_block(&mut out, "think", &[], msg.reasoning_content.as_deref());
                     }
                     Self::push_block(&mut out, "response", &[], msg.content.as_deref());
@@ -168,9 +177,28 @@ impl ChatTemplateEngine for KimiK3Template {
                 }
                 "tool" => {
                     tool_index += 1;
+                    // Prefer matching by `tool_call_id` so out-of-order parallel tool results
+                    // (e.g. Claude `tool_result` converted by `tai-gateway`) bind to the exact
+                    // function name and 1-based call index emitted by the assistant turn.
+                    let matched_call = msg.tool_call_id.as_deref().and_then(|cid| {
+                        last_tool_calls.and_then(|list| {
+                            list.iter().enumerate().find_map(|(i, tc)| {
+                                (tc.get("id").and_then(Value::as_str) == Some(cid)).then(|| {
+                                    let name = tc
+                                        .get("function")
+                                        .unwrap_or(tc)
+                                        .get("name")
+                                        .and_then(Value::as_str);
+                                    (name, i + 1)
+                                })
+                            })
+                        })
+                    });
+                    let resolved_idx = matched_call.map(|(_, idx)| idx).unwrap_or(tool_index);
                     let tool_name = msg
                         .name
                         .as_deref()
+                        .or_else(|| matched_call.and_then(|(name, _)| name))
                         .or_else(|| {
                             last_tool_calls
                                 .and_then(|list| list.get(tool_index - 1))
@@ -179,11 +207,11 @@ impl ChatTemplateEngine for KimiK3Template {
                         })
                         .ok_or_else(|| {
                             TextError::Template(
-                                "Kimi K3 tool message requires `name` or preceding assistant tool_call"
+                                "Kimi K3 tool message requires `name` or matching preceding assistant tool_call"
                                     .into(),
                             )
                         })?;
-                    let idx_s = tool_index.to_string();
+                    let idx_s = resolved_idx.to_string();
                     Self::push_block(
                         &mut out,
                         "message",

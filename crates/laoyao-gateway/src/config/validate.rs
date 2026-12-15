@@ -37,9 +37,12 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
             "routing.sample_size and metrics_stale_ms must be > 0".into(),
         ));
     }
-    if cfg.execution.text_cpu_threads == 0 || cfg.execution.text_max_queued_jobs == 0 {
+    if cfg.execution.max_request_body_bytes == 0
+        || cfg.execution.text_cpu_threads == 0
+        || cfg.execution.text_max_queued_jobs == 0
+    {
         return Err(ConfigError::Validation(
-            "execution.text_cpu_threads and text_max_queued_jobs must be > 0".into(),
+            "execution.max_request_body_bytes, text_cpu_threads, and text_max_queued_jobs must be > 0".into(),
         ));
     }
     if cfg.workers.poll_interval_ms == 0

@@ -1080,12 +1080,14 @@ async fn full_stack_execution_control_state_pd_failover_e2e() {
                     messages: vec![ChatMessage {
                         role: "user".into(),
                         content: Some("hi".into()),
+                        reasoning_content: None,
                         name: None,
                         tool_call_id: None,
                         tool_calls: None,
                     }],
                     tools: vec![],
                     add_generation_prompt: true,
+                    thinking: None,
                 },
                 sampling: SamplingParams {
                     max_new_tokens: 16,

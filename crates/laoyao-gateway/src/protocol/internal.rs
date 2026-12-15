@@ -64,6 +64,8 @@ pub struct ChatMessage {
     #[serde(default)]
     pub content: Option<String>,
     #[serde(default)]
+    pub reasoning_content: Option<String>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub tool_call_id: Option<String>,
@@ -77,6 +79,7 @@ pub enum RequestInput {
         messages: Vec<ChatMessage>,
         tools: Vec<Value>,
         add_generation_prompt: bool,
+        thinking: Option<bool>,
     },
     Prompt(String),
 }

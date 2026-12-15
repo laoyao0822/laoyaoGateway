@@ -163,7 +163,11 @@ async fn spawn_grpc_mock(
     };
     tokio::spawn(async move {
         let _ = tonic::transport::Server::builder()
-            .add_service(RequestServiceServer::new(svc))
+            .add_service(
+                RequestServiceServer::new(svc)
+                    .max_decoding_message_size(usize::MAX)
+                    .max_encoding_message_size(usize::MAX),
+            )
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await;
     });
@@ -739,4 +743,290 @@ async fn e2e_real_tcp_client_disconnect_propagates_cancel_to_grpc_backend() {
     }
     assert_eq!(control.active_permits.load(Ordering::SeqCst), 0);
     assert_eq!(control.active_loads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn e2e_tai_gateway_upstream_compat_sessions_content_parts_reasoning_thinking_and_sse() {
+    // Use ByteMockTokenizer so we can inspect exact rendered prompt bytes directly.
+    let text = Arc::new(ModelTextAssets {
+        model_type: "kimi_k31".into(),
+        tokenizer_kind: TokenizerKind::Tiktoken,
+        tokenizer: Arc::new(ByteMockTokenizer::new()),
+        template: Arc::new(KimiK3Template),
+        parser_kind: ParserKind::KimiK3,
+        eos_token_ids: vec![163586],
+        max_context_tokens: 4 * 1024 * 1024,
+        thinking_enabled: true,
+    });
+    let assets = Arc::new(ModelAssets::new(text));
+    let reply_tokens = assets
+        .text
+        .tokenizer
+        .encode(
+            "plain answer<|close|>response<|sep|><|close|>message<|sep|>",
+            false,
+        )
+        .unwrap();
+
+    let (infer_addr, _, _, submits) = spawn_grpc_mock(MockBackendBehavior::DecodeFinish {
+        chunks: vec![reply_tokens],
+    })
+    .await;
+
+    struct SessionCaptureControl {
+        inner: E2eControl,
+        seen_sessions: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl ControlPlane for SessionCaptureControl {
+        async fn admit_and_resolve_variant(
+            &self,
+            logical_model: &str,
+            explicit_version: Option<&str>,
+            session_id: Option<&str>,
+        ) -> Result<ResolvedAdmission, GatewayError> {
+            self.inner
+                .admit_and_resolve_variant(logical_model, explicit_version, session_id)
+                .await
+        }
+        async fn resolve_assets_for_tokenize(
+            &self,
+            logical_model: &str,
+            explicit_version: Option<&str>,
+        ) -> Result<(ModelVariant, Arc<ModelAssets>), GatewayError> {
+            self.inner
+                .resolve_assets_for_tokenize(logical_model, explicit_version)
+                .await
+        }
+        async fn select_prefill(
+            &self,
+            logical_model: &str,
+            variant: &ModelVariant,
+            session_id: Option<&str>,
+            prefix_tokens: &[TokenId],
+            excluded: &[String],
+        ) -> Result<SelectedInstance, GatewayError> {
+            self.seen_sessions
+                .lock()
+                .unwrap()
+                .push(session_id.map(String::from));
+            self.inner
+                .select_prefill(logical_model, variant, session_id, prefix_tokens, excluded)
+                .await
+        }
+        async fn select_decode(
+            &self,
+            variant: &ModelVariant,
+            ctx_len: usize,
+            excluded: &[String],
+        ) -> Result<SelectedInstance, GatewayError> {
+            self.inner.select_decode(variant, ctx_len, excluded).await
+        }
+        fn report_outcome(&self, instance_id: &str, outcome: InstanceOutcome) -> RetryDecision {
+            self.inner.report_outcome(instance_id, outcome)
+        }
+        fn is_ready(&self) -> bool {
+            self.inner.is_ready()
+        }
+        fn list_available_models(&self) -> Vec<ModelInfo> {
+            self.inner.list_available_models()
+        }
+    }
+
+    let seen_sessions = Arc::new(Mutex::new(Vec::new()));
+    let control = Arc::new(SessionCaptureControl {
+        inner: E2eControl {
+            mode: DeploymentMode::Hybrid,
+            prefill_addr: infer_addr.clone(),
+            decode_addr: infer_addr,
+            assets,
+            ready: Arc::new(AtomicBool::new(true)),
+            active_permits: Arc::new(AtomicUsize::new(0)),
+            active_loads: Arc::new(AtomicUsize::new(0)),
+        },
+        seen_sessions: seen_sessions.clone(),
+    });
+
+    let client = Arc::new(GrpcInferClient::new(TransportConfig::default()));
+    let runner = Arc::new(TextRunner::new(TextRunnerConfig::default()).unwrap());
+    let orch = Arc::new(PipelineOrchestrator::new(
+        control,
+        client,
+        runner,
+        PipelineConfig::default(),
+    ));
+
+    let mut ingress_cfg = IngressConfig::default();
+    ingress_cfg.session_fallback_to_user = false;
+    let app = build_router(Arc::new(IngressState {
+        orchestrator: orch,
+        auth: Arc::new(ApiKeyAuth::disabled()),
+        config: ingress_cfg,
+    }));
+
+    // 1. Multi-header session fallback + content array + developer role + reasoning_content +
+    //    out-of-order tool_call_id + reasoning_effort="none" + standard dual-chunk SSE usage!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .header("X-Claude-Code-Session-Id", "cc-sess-42")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "reasoning_effort": "none",
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                        "messages": [
+                            {"role": "developer", "content": [{"type": "text", "text": "sys-a"}, {"type": "text", "text": "sys-b"}]},
+                            {"role": "assistant", "reasoning_content": "prior-thought", "content": "calling", "tool_calls": [
+                                {"id": "tc-1", "type": "function", "function": {"name": "search", "arguments": "{}"}},
+                                {"id": "tc-2", "type": "function", "function": {"name": "calc", "arguments": "{}"}}
+                            ]},
+                            {"role": "tool", "tool_call_id": "tc-2", "content": [{"type": "text", "text": "42"}]},
+                            {"role": "tool", "tool_call_id": "tc-1", "content": "ok"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sse_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let data_lines: Vec<&str> = sse_text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    assert_eq!(*data_lines.last().unwrap(), "[DONE]");
+    let usage_chunk: Value = serde_json::from_str(data_lines[data_lines.len() - 2]).unwrap();
+    assert_eq!(usage_chunk["choices"].as_array().unwrap().len(), 0);
+    assert!(usage_chunk["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+    let finish_chunk: Value = serde_json::from_str(data_lines[data_lines.len() - 3]).unwrap();
+    assert_eq!(finish_chunk["choices"][0]["finish_reason"], "stop");
+    assert!(finish_chunk.get("usage").is_none());
+    assert!(sse_text.contains("\"content\":\"plain answer\""));
+    assert!(!sse_text.contains("\"reasoning_content\""));
+
+    let rendered_bytes: Vec<u8> = submits
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .prompt_token_ids
+        .iter()
+        .map(|&t| t as u8)
+        .collect();
+    let rendered_prompt = String::from_utf8_lossy(&rendered_bytes);
+    assert!(rendered_prompt.contains("role=\"system\""));
+    assert!(rendered_prompt.contains("sys-a\nsys-b"));
+    assert!(rendered_prompt.contains("prior-thought"));
+    assert!(rendered_prompt.contains("role=\"tool\" tool=\"calc\" index=\"2\""));
+    assert!(rendered_prompt.contains("role=\"tool\" tool=\"search\" index=\"1\""));
+    assert!(rendered_prompt.ends_with("<|open|>response<|sep|>"));
+
+    // 2. Priority check: Codex `session_id` header beats `x-claude-code-session-id`;
+    //    `prompt_cache_key` works when no headers present; `user` ignored when fallback disabled.
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .header("session_id", "codex-99")
+                .header("x-claude-code-session-id", "cc-low-prio")
+                .body(Body::from(
+                    json!({"model": "kimi-k3.1-pro", "messages": [{"role": "user", "content": "hi"}], "stream": false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({"model": "kimi-k3.1-pro", "prompt_cache_key": "pck-7", "messages": [{"role": "user", "content": "hi"}], "stream": false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({"model": "kimi-k3.1-pro", "user": "shared-uid", "messages": [{"role": "user", "content": "hi"}], "stream": false}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        seen_sessions.lock().unwrap().as_slice(),
+        &[
+            Some("cc-sess-42".into()),
+            Some("codex-99".into()),
+            Some("pck-7".into()),
+            None,
+        ]
+    );
+
+    // 3. Unsupported image_url content part fails fast with 400 (no silent drop).
+    let img_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Request body > Axum's default 2 MiB (2.5 MiB) is accepted under 32 MiB DefaultBodyLimit!
+    let big_text = "a".repeat(2_500_000);
+    let big_resp = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "messages": [{"role": "user", "content": big_text}],
+                        "stream": false
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        big_resp.status(),
+        StatusCode::OK,
+        "2.5 MiB long-context request must pass 32 MiB DefaultBodyLimit"
+    );
 }

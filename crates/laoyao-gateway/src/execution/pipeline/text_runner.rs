@@ -69,20 +69,21 @@ impl TextRunner {
                     messages,
                     tools,
                     add_generation_prompt,
+                    thinking,
                 } => {
                     let tmpl_msgs: Vec<TemplateMessage> = messages
                         .into_iter()
                         .map(|m| TemplateMessage {
                             role: m.role,
                             content: m.content,
-                            reasoning_content: None,
+                            reasoning_content: m.reasoning_content,
                             name: m.name,
                             tool_call_id: m.tool_call_id,
                             tool_calls: m.tool_calls,
                         })
                         .collect();
                     text_assets
-                        .encode_chat(&tmpl_msgs, tools, add_generation_prompt)
+                        .encode_chat(&tmpl_msgs, tools, add_generation_prompt, thinking)
                         .map_err(|e| GatewayError::InvalidRequest(e.to_string()))
                 }
             };

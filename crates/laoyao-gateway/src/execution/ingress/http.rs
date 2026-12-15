@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -15,22 +15,40 @@ use crate::execution::ingress::sse::{
 };
 use crate::execution::pipeline::PipelineOrchestrator;
 use crate::protocol::internal::{
-    GatewayError, InferenceRequest, RequestInput, SamplingParams, TokenizeRequest,
+    ChatMessage, GatewayError, InferenceRequest, RequestInput, SamplingParams, TokenizeRequest,
 };
 use crate::protocol::openai::{
     ChatCompletionRequest, CommonRequestParams, CompletionRequest, ModelObject, ModelsListResponse,
-    TokenizeHttpRequest, TokenizeHttpResponse,
+    OpenAiChatMessage, TokenizeHttpRequest, TokenizeHttpResponse,
 };
+
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+pub fn default_session_headers() -> Vec<String> {
+    vec![
+        "x-session-id".into(),
+        "session_id".into(),
+        "x-conversation-id".into(),
+        "conversation_id".into(),
+        "x-claude-code-session-id".into(),
+    ]
+}
 
 #[derive(Debug, Clone)]
 pub struct IngressConfig {
     pub default_max_new_tokens: u64,
+    pub max_request_body_bytes: usize,
+    pub session_headers: Vec<String>,
+    pub session_fallback_to_user: bool,
 }
 
 impl Default for IngressConfig {
     fn default() -> Self {
         Self {
             default_max_new_tokens: 1024,
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
+            session_headers: default_session_headers(),
+            session_fallback_to_user: true,
         }
     }
 }
@@ -47,6 +65,7 @@ pub fn build_router(state: Arc<IngressState>) -> Router {
         .route("/v1/completions", post(handle_completions))
         .route("/v1/models", get(handle_models))
         .route("/v1/tokenize", post(handle_tokenize))
+        .layer(DefaultBodyLimit::max(state.config.max_request_body_bytes))
         .layer(middleware::from_fn_with_state(
             state.auth.clone(),
             api_key_middleware,
@@ -71,21 +90,49 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(String::from)
 }
 
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.and_then(|s| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    })
+}
+
+fn extract_session_id(
+    config: &IngressConfig,
+    headers: &HeaderMap,
+    common: &mut CommonRequestParams,
+) -> Option<String> {
+    for name in &config.session_headers {
+        if let Some(val) = header_str(headers, name) {
+            return Some(val);
+        }
+    }
+    non_empty(common.session_id.take())
+        .or_else(|| non_empty(common.prompt_cache_key.take()))
+        .or_else(|| {
+            config
+                .session_fallback_to_user
+                .then(|| non_empty(common.user.take()))
+                .flatten()
+        })
+}
+
+fn convert_messages(raw: Vec<OpenAiChatMessage>) -> Result<Vec<ChatMessage>, GatewayError> {
+    raw.into_iter().map(OpenAiChatMessage::into_internal).collect()
+}
+
 async fn dispatch_inference(
     state: Arc<IngressState>,
     headers: HeaderMap,
     model: String,
     input: RequestInput,
-    common: CommonRequestParams,
+    mut common: CommonRequestParams,
     max_completion_tokens: Option<u64>,
 ) -> Response {
     let is_chat = matches!(input, RequestInput::Chat { .. });
     let stream = common.stream.unwrap_or(false);
-    let include_usage = common.stream_options.map_or(false, |o| o.include_usage);
-    let session_id = header_str(&headers, "x-session-id")
-        .or_else(|| header_str(&headers, "x-conversation-id"))
-        .or(common.session_id)
-        .or(common.user);
+    let include_usage = common.stream_options.as_ref().map_or(false, |o| o.include_usage);
+    let session_id = extract_session_id(&state.config, &headers, &mut common);
 
     let sampling = SamplingParams {
         max_new_tokens: max_completion_tokens
@@ -149,10 +196,19 @@ async fn handle_chat_completions(
             "model and messages must be non-empty".into(),
         ));
     }
+    let thinking = match body.resolve_thinking_override() {
+        Ok(t) => t,
+        Err(err) => return error_into_response(err),
+    };
+    let messages = match convert_messages(body.messages) {
+        Ok(m) => m,
+        Err(err) => return error_into_response(err),
+    };
     let input = RequestInput::Chat {
-        messages: body.messages,
+        messages,
         tools: body.tools.unwrap_or_default(),
         add_generation_prompt: true,
+        thinking,
     };
     dispatch_inference(
         state,
@@ -221,11 +277,18 @@ async fn handle_tokenize(
     }
 
     let input = match (body.messages, body.prompt) {
-        (Some(messages), _) if !messages.is_empty() => RequestInput::Chat {
-            messages,
-            tools: body.tools.unwrap_or_default(),
-            add_generation_prompt: body.add_generation_prompt.unwrap_or(true),
-        },
+        (Some(raw_messages), _) if !raw_messages.is_empty() => {
+            let messages = match convert_messages(raw_messages) {
+                Ok(m) => m,
+                Err(err) => return error_into_response(err),
+            };
+            RequestInput::Chat {
+                messages,
+                tools: body.tools.unwrap_or_default(),
+                add_generation_prompt: body.add_generation_prompt.unwrap_or(true),
+                thinking: None,
+            }
+        }
         (_, Some(prompt)) => RequestInput::Prompt(prompt),
         _ => {
             return error_into_response(GatewayError::InvalidRequest(

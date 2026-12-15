@@ -166,10 +166,11 @@ impl OutputPipeline {
         ctx: &RequestContext,
         stop_strings: Vec<String>,
         structured_chat_parser: bool,
+        thinking_override: Option<bool>,
         client_write_timeout: Duration,
     ) -> Self {
         let parser = if structured_chat_parser {
-            ctx.assets.text.new_parser()
+            ctx.assets.text.new_parser(thinking_override)
         } else {
             create_stream_parser(ParserKind::Plain, false)
         };
@@ -345,10 +346,15 @@ async fn run_request_task(
             ctx.rotate_request_id();
         }
 
+        let (structured_chat, thinking_override) = match &req.input {
+            RequestInput::Chat { thinking, .. } => (true, *thinking),
+            RequestInput::Prompt(_) => (false, None),
+        };
         let mut output = OutputPipeline::new(
             &ctx,
             req.sampling.stop.clone(),
-            matches!(req.input, RequestInput::Chat { .. }),
+            structured_chat,
+            thinking_override,
             config.client_write_timeout,
         );
 
@@ -793,12 +799,14 @@ mod tests {
                 messages: vec![ChatMessage {
                     role: "user".into(),
                     content: Some("hi".into()),
+                    reasoning_content: None,
                     name: None,
                     tool_call_id: None,
                     tool_calls: None,
                 }],
                 tools: vec![],
                 add_generation_prompt: true,
+                thinking: None,
             },
             sampling: SamplingParams {
                 max_new_tokens: 64,

@@ -106,8 +106,11 @@ impl ModelTextAssets {
         }
     }
 
-    pub fn new_parser(&self) -> Box<dyn StreamParser> {
-        create_stream_parser(self.parser_kind, self.thinking_enabled)
+    pub fn new_parser(&self, thinking_override: Option<bool>) -> Box<dyn StreamParser> {
+        create_stream_parser(
+            self.parser_kind,
+            thinking_override.unwrap_or(self.thinking_enabled),
+        )
     }
 
     pub fn encode_chat(
@@ -115,13 +118,14 @@ impl ModelTextAssets {
         messages: &[TemplateMessage],
         tools: Vec<serde_json::Value>,
         add_generation_prompt: bool,
+        thinking_override: Option<bool>,
     ) -> Result<Vec<i32>, TextError> {
         let segments = self.template.render_segments(
             messages,
             &RenderOptions {
                 tools,
                 add_generation_prompt,
-                thinking: self.thinking_enabled,
+                thinking: thinking_override.unwrap_or(self.thinking_enabled),
             },
         )?;
         self.tokenizer.encode_segments(&segments)
@@ -351,6 +355,7 @@ mod tests {
                 }],
                 vec![],
                 true,
+                None,
             )
             .unwrap();
         // Control markers `<|open|>` (163587), `<|sep|>` (163589), `<|close|>` (163588), `<|end_of_msg|>` (163586)
@@ -368,7 +373,7 @@ mod tests {
         );
         let gen_tokens = assets.tokenizer.encode(&sample, true).unwrap();
         let mut detok = assets.new_detokenizer(true);
-        let mut parser = assets.new_parser();
+        let mut parser = assets.new_parser(None);
         let mut reasoning = String::new();
         let mut content = String::new();
         for &tid in &gen_tokens {
@@ -413,5 +418,91 @@ mod tests {
             }
         }
         assert_eq!(out, body);
+    }
+
+    #[test]
+    fn kimi_k3_template_supports_developer_role_reasoning_and_out_of_order_tool_call_ids() {
+        let msgs = vec![
+            TemplateMessage {
+                role: "developer".into(),
+                content: Some("Be concise.".into()),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            TemplateMessage {
+                role: "user".into(),
+                content: Some("Check A and B".into()),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            },
+            TemplateMessage {
+                role: "assistant".into(),
+                content: Some("Checking".into()),
+                reasoning_content: Some("need two tools".into()),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Some(vec![
+                    json!({"id": "call_a", "type": "function", "function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}}),
+                    json!({"id": "call_b", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}}),
+                ]),
+            },
+            // Out-of-order tool results with NO `name` field (Claude->OpenAI format via tai-gateway).
+            TemplateMessage {
+                role: "tool".into(),
+                content: Some("file-body".into()),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: Some("call_b".into()),
+                tool_calls: None,
+            },
+            TemplateMessage {
+                role: "tool".into(),
+                content: Some("ls-out".into()),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: Some("call_a".into()),
+                tool_calls: None,
+            },
+        ];
+
+        let rendered: String = KimiK3Template
+            .render_segments(
+                &msgs,
+                &RenderOptions {
+                    tools: vec![],
+                    add_generation_prompt: true,
+                    thinking: true,
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+
+        assert!(rendered.contains("role=\"system\""));
+        assert!(rendered.contains("Be concise."));
+        assert!(rendered.contains("<|open|>think<|sep|>need two tools<|close|>think<|sep|>"));
+        assert!(rendered.contains("role=\"tool\" tool=\"read\" index=\"2\""));
+        assert!(rendered.contains("role=\"tool\" tool=\"bash\" index=\"1\""));
+        assert!(rendered.ends_with("<|open|>think<|sep|>"));
+
+        let no_think: String = KimiK3Template
+            .render_segments(
+                &msgs[..2],
+                &RenderOptions {
+                    tools: vec![],
+                    add_generation_prompt: true,
+                    thinking: false,
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|s| s.text)
+            .collect();
+        assert!(no_think.ends_with("<|open|>response<|sep|>"));
     }
 }
