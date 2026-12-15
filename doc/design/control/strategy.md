@@ -33,7 +33,7 @@ flowchart TD
 | `strategy/mod.rs` | `CompositePrefillStrategy`、`StrategyConfig`、`StrategyKind` | Prefill / Hybrid / 工厂 | 策略配置枚举、按配置构造策略实例、默认 Prefill 组合编排与统一后置回写 |
 | `strategy/p2c.rs` | `P2cStrategy` | Prefill / Hybrid / Decode | 纯无状态 `O(1)` P2C 负载均衡（`sample_size` 可配） |
 | `strategy/session.rs` | `SessionAffinityPlanner` | Prefill / Hybrid | 动态 Session 查表、池基线过载判定、迟滞迁移、冷却期防抖与 `MODE_PREFIX_PULL` 构造 |
-| `strategy/prefix.rs` | `PrefixAwareStrategy` | Prefill / Hybrid | 链式前缀检查点计算、`PrefixIndex` Top-K 命中查询、与低负载候选联合打分 |
+| `strategy/prefix.rs` | `PrefixAwareStrategy`、`resolve_prefix_pull_hint` | Prefill / Hybrid / Decode KV 源 | 链式前缀检查点计算、`PrefixIndex` Top-K 命中查询、与低负载候选联合打分，以及跨实例 `P→P` / 反向 `D→P` 统一 `MODE_PREFIX_PULL` 源推导 |
 | `strategy/decode_kv.rs` | `DecodeKvStrategy` | Decode | 严格同 `ModelVariant` 约束下基于 HBM/DRAM 水位、`ctx_len` 与 EMA 步延迟的 P2C 选路 |
 
 ## 各策略决策细则
@@ -71,7 +71,10 @@ flowchart TD
      effective_score = load_score.saturating_sub(prefix_bonus)
      ```
    - 合并去重后按 `effective_score` 升序依次尝试 `try_acquire_circuit` + `acquire_load_guard` 抢占首个成功节点。
-4. **前缀回写**：选定节点后，若已计算检查点则调用 `PrefixIndex::record_prefix(variant, &checkpoints, chosen_id, now)` 写入本地倒排表并经 `SyncHub` 同步给其它网关。
+4. **统一跨实例 `P→P` 与反向 `D→P` `PrefixPull` 推导（`resolve_prefix_pull_hint`）**：
+   - 生成阶段完成后（PD 分离模式下在 Decode 实例 `D`，Hybrid 模式下在 Hybrid 实例），执行层通过 `ControlPlane::record_completed_turn` 将完整 `(prompt_tokens + emitted_tokens)` 前缀检查点写入 `PrefixIndex`（天然经 `SyncHub` 跨网关同步）；
+   - 选定目标 Prefill 节点 `P_chosen` 后（无论是 Session 原地命中、Session 过载迁移，还是无状态 `PrefixAware` 避热点切到空闲 P），只要 `PrefixIndex` 中存在任意更深前缀匹配且健康暴露 `transfer_addr` 的同版本实例（`Prefill`、`Hybrid` 或 `Decode`），自动为 `SelectedInstance` 附带 `RemoteKvHint::prefix_pull(source.transfer_addr)`，统一激活 `laoyaoInfer` 的多轮 `D→P` 与跨 `P→P` RDMA 前缀拉取；
+5. **前缀回写**：选定节点后，若已计算检查点则调用 `PrefixIndex::record_checkpoints` 写入本地倒排表并经 `SyncHub` 同步给其它网关。
 
 ### 4. 默认 Prefill 组合策略：`CompositePrefillStrategy`（`strategy/mod.rs`）
 - 按顺序编排 **Session 动态亲和/迁移 → Prefix 缓存加权 → P2C 兜底**；

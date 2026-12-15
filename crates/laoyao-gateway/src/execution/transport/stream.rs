@@ -43,6 +43,17 @@ impl InferSampling {
     }
 }
 
+/// Model-agnostic multimodal span & opaque payload matching `laoyaoInfer` `MultimodalItem`.
+/// On `InferStage::Decode`, `payload` is stripped automatically on the wire so Decode instances
+/// compute identical `mm-hash` block chains with zero vision weight/bandwidth overhead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InferMultimodalItem {
+    pub mm_hash: [u8; 32],
+    pub offset: u64,
+    pub length: u64,
+    pub payload: Arc<Vec<u8>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct InferSubmit {
     pub request_id: String,
@@ -52,6 +63,7 @@ pub struct InferSubmit {
     pub stage: InferStage,
     pub remote_kv: Option<RemoteKvHint>,
     pub sampling: Option<InferSampling>,
+    pub multimodal_items: Vec<InferMultimodalItem>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -272,6 +272,12 @@ impl InstanceRuntime {
         CircuitState::from_u8(self.circuit_state.load(Ordering::Acquire))
     }
 
+    /// True when this instance is healthy enough to serve as a cross-instance `PrefixPull` KV source.
+    pub fn is_transfer_source_healthy(&self) -> bool {
+        self.circuit_state() == CircuitState::Closed
+            && self.metrics_healthy.load(Ordering::Acquire)
+    }
+
     pub fn try_acquire_circuit(&self, now_mono_ms: u64) -> CircuitAcquire {
         match self.circuit_state() {
             CircuitState::Closed => CircuitAcquire::Allowed,

@@ -14,7 +14,7 @@ use crate::protocol::internal::GatewayError;
 
 pub use decode_kv::{DecodeKvConfig, DecodeKvStrategy};
 pub use p2c::P2cStrategy;
-pub use prefix::{PrefixAwareStrategy, PrefixStrategyConfig};
+pub use prefix::{resolve_prefix_pull_hint, PrefixAwareStrategy, PrefixStrategyConfig};
 pub use session::{SessionAffinityPlanner, SessionDecision, SessionStrategyConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +82,7 @@ impl PrefillStrategy for CompositePrefillStrategy {
         ctx: &PrefillContext<'_>,
         env: &RoutingEnv<'_>,
     ) -> Result<SelectedInstance, GatewayError> {
-        // Hash long prompts at most once and reuse checkpoints for both lookup and writeback.
+        // Hash long prompts at most once and reuse checkpoints/matches for lookup, pull hint, and writeback.
         let checkpoints = if ctx.prefix_tokens.len() >= self.prefix.config().min_prefix_tokens {
             env.state
                 .affinity
@@ -91,25 +91,40 @@ impl PrefillStrategy for CompositePrefillStrategy {
         } else {
             Vec::new()
         };
+        let matched = if !checkpoints.is_empty() {
+            env.state
+                .affinity
+                .prefixes
+                .match_checkpoints(ctx.variant, &checkpoints, ctx.now.mono_ms)
+        } else {
+            HashMap::new()
+        };
 
         let (selected, already_bound) = if let Some(sid) = ctx.session_id {
             match self.session.try_select(ctx, env, sid) {
                 SessionDecision::Selected {
-                    instance,
+                    mut instance,
                     bound_already,
-                } => (instance, bound_already),
+                } => {
+                    // Even when staying on a session-pinned Prefill (or migrating P1→P2), if a
+                    // Decode/peer instance holds a strictly deeper KV prefix (e.g. Turn-1 assistant
+                    // output on D1), prefer pulling that deeper prefix over RDMA (`D→P` / `P→P`).
+                    if !matched.is_empty() {
+                        if let Some(deeper_pull) =
+                            resolve_prefix_pull_hint(ctx, &instance.instance_id, &matched)
+                        {
+                            instance.remote_kv_hint = Some(deeper_pull);
+                        }
+                    }
+                    (instance, bound_already)
+                }
                 SessionDecision::Miss => (
-                    self.prefix
-                        .select_with_checkpoints(ctx, env, &checkpoints)?,
+                    self.prefix.select_with_matches(ctx, env, &matched)?,
                     false,
                 ),
             }
         } else {
-            (
-                self.prefix
-                    .select_with_checkpoints(ctx, env, &checkpoints)?,
-                true,
-            )
+            (self.prefix.select_with_matches(ctx, env, &matched)?, true)
         };
 
         if let Some(sid) = ctx.session_id {

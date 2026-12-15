@@ -28,7 +28,7 @@ stateDiagram-v2
 
 | 方向 | 消息类型 | 约定 |
 | --- | --- | --- |
-| Gateway → Infer（首帧） | `SubmitRequest` | 必须作为新开流的首帧，携带 `request_id`、`prompt_token_ids`、`max_new_tokens`、`eos_token_ids`、`entry_stage`（`STAGE_PREFILL` / `STAGE_DECODE`） |
+| Gateway → Infer（首帧） | `SubmitRequest` | 必须作为新开流的首帧，携带 `request_id`、`prompt_token_ids`、`max_new_tokens`、`eos_token_ids`、`entry_stage`（`STAGE_PREFILL` / `STAGE_DECODE`）、可选 `remote_kv`、`sampling` 及 `multimodal_items`（`STAGE_DECODE` 自动剥离 `payload` 仅透传 48B `MultimodalSpan`） |
 | Gateway → Infer（后续） | `CancelRequest` | 携带同流一致的 `request_id`，至多发送一次 |
 | Infer → Gateway（中间帧） | `RequestEvent` | 携带增量 `new_token_ids`，`completion` 为空 |
 | Infer → Gateway（终态帧） | `RequestEvent` | `completion` 为 `finish_reason`（`EOS`/`LENGTH`/`CANCELLED`/`ERROR`）或 `handoff_complete`，随后服务端正常结束流 |
@@ -55,7 +55,5 @@ stateDiagram-v2
 
 ## 测试抽象与协议扩展预留
 
-- **`InferClient` 接口抽象**：`Pipeline` 只面向 `InferClient` 接口编程，生产注入 gRPC 连接池实现，测试与纯 CPU 压测注入内存 Mock 实现。
-- **后续与 `laoyaoInfer` 协同扩展预留**（仅在 `Transport` 适配层补充映射，不影响上层结构）：
-  1. `SubmitRequest` 补全采样参数（`temperature`、`top_p`、`top_k`、`repetition_penalty`、`seed`、`logprobs`）；
-  2. `SubmitRequest` 补充 P→D 交接上下文（已生成首 token 历史及跨实例 KV 定位信息）。
+- **放开 gRPC 消息大小上限**：与 `laoyaoInfer` 服务端 `SetMaxReceiveMessageSize(-1)` 对齐，客户端显式配置 `max_encoding_message_size(usize::MAX)` / `max_decoding_message_size(usize::MAX)`，避免超长上下文或多模态视觉 `payload`（单张 2K 图约 4.8 MB）触发 tonic 默认 4 MiB 上限。
+- **测试抽象**：`Pipeline` 只面向 `InferClient` 接口编程，生产注入 gRPC 连接池实现，测试与纯 CPU 压测注入内存 Mock 实现。

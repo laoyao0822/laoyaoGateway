@@ -1,9 +1,44 @@
+use std::collections::HashMap;
+
 use crate::control::routing::{
     is_excluded, PoolSampler, PrefillContext, PrefillStrategy, RoutingEnv, SampleQuery,
 };
 use crate::control::SelectedInstance;
-use crate::protocol::internal::GatewayError;
+use crate::protocol::internal::{GatewayError, RemoteKvHint};
 use crate::state::{CircuitState, PoolRole, PrefixCheckpoint};
+
+/// Find the deepest healthy cluster instance (Prefill, Hybrid, or Decode) holding a strictly
+/// deeper matched KV prefix than `selected_id`, returning `MODE_PREFIX_PULL` if it publishes
+/// `transfer_addr`. Unifies cross-Prefill `P→P` pull and multi-turn reverse `D→P` pull.
+pub fn resolve_prefix_pull_hint(
+    ctx: &PrefillContext<'_>,
+    selected_id: &str,
+    matched: &HashMap<String, usize>,
+) -> Option<RemoteKvHint> {
+    let local_depth = matched.get(selected_id).copied().unwrap_or(0);
+    let mut best: Option<(&str, &str, usize)> = None;
+    for (inst_id, &depth) in matched {
+        if inst_id == selected_id || depth <= local_depth {
+            continue;
+        }
+        if let Some((best_id, _, best_depth)) = best {
+            if depth < best_depth || (depth == best_depth && inst_id.as_str() >= best_id) {
+                continue;
+            }
+        }
+        let entry = PoolSampler::find_entry(&ctx.pool.prefills, inst_id)
+            .or_else(|| PoolSampler::find_entry(&ctx.pool.decodes, inst_id));
+        let Some(entry) = entry else { continue };
+        let Some(addr) = entry.transfer_addr.as_deref().filter(|a| !a.is_empty()) else {
+            continue;
+        };
+        if !entry.runtime.is_transfer_source_healthy() {
+            continue;
+        }
+        best = Some((inst_id.as_str(), addr, depth));
+    }
+    best.map(|(_, addr, _)| RemoteKvHint::prefix_pull(addr))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct PrefixStrategyConfig {
@@ -59,11 +94,31 @@ impl PrefixAwareStrategy {
     }
 
     /// Select using caller-provided precomputed checkpoints (no prefix writeback performed here).
+    /// When the winning Prefill instance has a shallower local match than another healthy Prefill
+    /// or Decode instance (e.g. overload offload `P→P` or multi-turn `D→P`), automatically
+    /// attaches `MODE_PREFIX_PULL` pointing to the deepest KV holder's `transfer_addr`.
     pub fn select_with_checkpoints(
         &self,
         ctx: &PrefillContext<'_>,
         env: &RoutingEnv<'_>,
         checkpoints: &[PrefixCheckpoint],
+    ) -> Result<SelectedInstance, GatewayError> {
+        let matched = if ctx.prefix_tokens.len() >= self.cfg.min_prefix_tokens && !checkpoints.is_empty() {
+            env.state
+                .affinity
+                .prefixes
+                .match_checkpoints(ctx.variant, checkpoints, ctx.now.mono_ms)
+        } else {
+            HashMap::new()
+        };
+        self.select_with_matches(ctx, env, &matched)
+    }
+
+    pub(crate) fn select_with_matches(
+        &self,
+        ctx: &PrefillContext<'_>,
+        env: &RoutingEnv<'_>,
+        matched: &HashMap<String, usize>,
     ) -> Result<SelectedInstance, GatewayError> {
         let q = SampleQuery {
             entries: &ctx.pool.prefills,
@@ -76,25 +131,15 @@ impl PrefixAwareStrategy {
             now_mono_ms: ctx.now.mono_ms,
         };
 
-        if ctx.prefix_tokens.len() < self.cfg.min_prefix_tokens || checkpoints.is_empty() {
-            return env
-                .sampler
-                .sample_and_acquire(&q, self.cfg.sample_size, env.scorer);
-        }
-
-        let matched =
-            env.state
-                .affinity
-                .prefixes
-                .match_checkpoints(ctx.variant, checkpoints, ctx.now.mono_ms);
         if matched.is_empty() {
             return env
                 .sampler
                 .sample_and_acquire(&q, self.cfg.sample_size, env.scorer);
         }
 
-        let mut ranked_hits: Vec<(String, usize)> = matched.into_iter().collect();
-        ranked_hits.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let mut ranked_hits: Vec<(&String, usize)> =
+            matched.iter().map(|(id, &depth)| (id, depth)).collect();
+        ranked_hits.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
         let mut joint: Vec<(&crate::state::InstanceEntry, u64)> =
             Vec::with_capacity(self.cfg.top_k + self.cfg.sample_size);
@@ -103,10 +148,10 @@ impl PrefixAwareStrategy {
             if joint.len() >= self.cfg.top_k {
                 break;
             }
-            if is_excluded(&inst_id, ctx.excluded, None) {
+            if is_excluded(inst_id, ctx.excluded, None) {
                 continue;
             }
-            let Some(entry) = PoolSampler::find_entry(&ctx.pool.prefills, &inst_id) else {
+            let Some(entry) = PoolSampler::find_entry(&ctx.pool.prefills, inst_id) else {
                 continue;
             };
             let Some(eval) = env.sampler.evaluate_entry(
@@ -129,39 +174,48 @@ impl PrefixAwareStrategy {
             joint.push((entry, effective));
         }
 
-        if joint.is_empty() {
-            return env
+        let mut selected = if joint.is_empty() {
+            env.sampler
+                .sample_and_acquire(&q, self.cfg.sample_size, env.scorer)?
+        } else {
+            // Merge O(1) low-load baseline candidates so overloaded prefix hits lose cleanly.
+            let baseline = env
                 .sampler
-                .sample_and_acquire(&q, self.cfg.sample_size, env.scorer);
-        }
-
-        // Merge O(1) low-load baseline candidates so overloaded prefix hits lose cleanly.
-        let baseline = env
-            .sampler
-            .sample_candidates(&q, self.cfg.sample_size, env.scorer);
-        for cand in baseline {
-            if !joint
-                .iter()
-                .any(|(e, _)| e.instance_id == cand.entry.instance_id)
-            {
-                joint.push((cand.entry, cand.load_score));
+                .sample_candidates(&q, self.cfg.sample_size, env.scorer);
+            for cand in baseline {
+                if !joint
+                    .iter()
+                    .any(|(e, _)| e.instance_id == cand.entry.instance_id)
+                {
+                    joint.push((cand.entry, cand.load_score));
+                }
             }
-        }
 
-        joint.sort_by_key(|(_, score)| *score);
-        for (entry, _) in joint {
-            if let Some(sel) = env.sampler.try_acquire_entry(
-                entry,
-                ctx.prefix_tokens.len(),
-                ctx.now.mono_ms,
-                None,
-            ) {
-                return Ok(sel);
+            joint.sort_by_key(|(_, score)| *score);
+            let mut acquired = None;
+            for (entry, _) in joint {
+                if let Some(sel) = env.sampler.try_acquire_entry(
+                    entry,
+                    ctx.prefix_tokens.len(),
+                    ctx.now.mono_ms,
+                    None,
+                ) {
+                    acquired = Some(sel);
+                    break;
+                }
             }
-        }
+            match acquired {
+                Some(sel) => sel,
+                None => env
+                    .sampler
+                    .sample_and_acquire(&q, self.cfg.sample_size, env.scorer)?,
+            }
+        };
 
-        env.sampler
-            .sample_and_acquire(&q, self.cfg.sample_size, env.scorer)
+        if selected.remote_kv_hint.is_none() {
+            selected.remote_kv_hint = resolve_prefix_pull_hint(ctx, &selected.instance_id, matched);
+        }
+        Ok(selected)
     }
 }
 

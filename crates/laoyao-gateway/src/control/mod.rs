@@ -149,6 +149,18 @@ pub trait ControlPlane: Send + Sync {
 
     fn report_outcome(&self, instance_id: &str, outcome: InstanceOutcome) -> RetryDecision;
 
+    /// Record full `(prompt + emitted)` KV prefix ownership on the instance that finished
+    /// generation (Decode in PD mode, Hybrid in Hybrid mode) to enable multi-turn `D→P` / `P→P`
+    /// `PrefixPull` across the cluster.
+    fn record_completed_turn(
+        &self,
+        _variant: &ModelVariant,
+        _instance_id: &str,
+        _prompt_tokens: &[TokenId],
+        _emitted_tokens: &[TokenId],
+    ) {
+    }
+
     fn is_ready(&self) -> bool;
 
     fn list_available_models(&self) -> Vec<ModelInfo>;
@@ -168,6 +180,7 @@ pub struct GatewayControlPlane {
     admission: AdmissionController,
     routing: RoutingEngine,
     resilience: ResilienceController,
+    min_prefix_tokens: usize,
 }
 
 impl GatewayControlPlane {
@@ -181,11 +194,13 @@ impl GatewayControlPlane {
         config: ControlConfig,
         routing: RoutingEngine,
     ) -> Self {
+        let min_prefix_tokens = config.strategy.prefix.min_prefix_tokens;
         Self {
             state,
             admission: AdmissionController::new(config.admission),
             routing,
             resilience: ResilienceController::new(config.resilience),
+            min_prefix_tokens,
         }
     }
 
@@ -250,6 +265,26 @@ impl ControlPlane for GatewayControlPlane {
     fn report_outcome(&self, instance_id: &str, outcome: InstanceOutcome) -> RetryDecision {
         self.resilience
             .report_outcome(&self.state, instance_id, outcome)
+    }
+
+    fn record_completed_turn(
+        &self,
+        variant: &ModelVariant,
+        instance_id: &str,
+        prompt_tokens: &[TokenId],
+        emitted_tokens: &[TokenId],
+    ) {
+        let total = prompt_tokens.len().saturating_add(emitted_tokens.len());
+        if emitted_tokens.is_empty() || total < self.min_prefix_tokens {
+            return;
+        }
+        let mut full_tokens = Vec::with_capacity(total);
+        full_tokens.extend_from_slice(prompt_tokens);
+        full_tokens.extend_from_slice(emitted_tokens);
+        self.state
+            .affinity
+            .prefixes
+            .record_local(variant, &full_tokens, instance_id, self.state.now());
     }
 
     fn is_ready(&self) -> bool {

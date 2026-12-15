@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::execution::transport::pool::{ChannelPool, TransportConfig};
-use crate::execution::transport::stream::{InferError, InferStream, InferSubmit};
+use crate::execution::transport::stream::{InferError, InferStage, InferStream, InferSubmit};
 use crate::protocol::internal::RemoteKvMode;
 
 #[async_trait]
@@ -40,7 +40,11 @@ impl InferClient for GrpcInferClient {
         submit: InferSubmit,
     ) -> Result<InferStream, InferError> {
         let channel = self.pool.get_channel(addr).await?;
-        let mut client = RequestServiceClient::new(channel);
+        // Match `laoyaoInfer`'s `SetMaxReceiveMessageSize(-1)` so long prompts and multimodal
+        // payloads (>4 MiB) never hit tonic's default 4 MiB message size cap.
+        let mut client = RequestServiceClient::new(channel)
+            .max_encoding_message_size(usize::MAX)
+            .max_decoding_message_size(usize::MAX);
 
         // Capacity >= 4 ensures synchronous `try_send(CancelRequest)` in `CancelGuard::drop`
         // never blocks or fails due to full buffer.
@@ -60,6 +64,21 @@ impl InferClient for GrpcInferClient {
             top_k: s.top_k,
             seed: s.seed,
         });
+        let strip_payload = submit.stage == InferStage::Decode;
+        let multimodal_items = submit
+            .multimodal_items
+            .into_iter()
+            .map(|mm| wire::MultimodalItem {
+                mm_hash: mm.mm_hash.to_vec(),
+                offset: mm.offset,
+                length: mm.length,
+                payload: if strip_payload {
+                    Vec::new()
+                } else {
+                    mm.payload.as_ref().clone()
+                },
+            })
+            .collect();
 
         let request_id = submit.request_id.clone();
         let first_cmd = wire::RequestCommand {
@@ -72,6 +91,7 @@ impl InferClient for GrpcInferClient {
                     entry_stage: submit.stage.to_wire(),
                     remote_kv,
                     sampling,
+                    multimodal_items,
                 },
             )),
         };
@@ -109,11 +129,14 @@ mod tests {
     use tonic::{Request, Response, Status, Streaming};
 
     use super::*;
-    use crate::execution::transport::stream::{InferCompletion, InferFinishReason, InferStage};
+    use crate::execution::transport::stream::{
+        InferCompletion, InferFinishReason, InferMultimodalItem,
+    };
 
     struct MockInferServer {
         active_ids: Arc<Mutex<HashSet<String>>>,
         cancelled_ids: Arc<Mutex<Vec<String>>>,
+        seen_mm: Arc<Mutex<Vec<(i32, Vec<wire::MultimodalItem>)>>>,
         cancel_notify: Arc<Notify>,
         mode: MockServerMode,
     }
@@ -149,6 +172,12 @@ mod tests {
                 if !ids.insert(submit.request_id.clone()) {
                     return Err(Status::already_exists("duplicate request_id"));
                 }
+            }
+            if !submit.multimodal_items.is_empty() {
+                self.seen_mm
+                    .lock()
+                    .unwrap()
+                    .push((submit.entry_stage, submit.multimodal_items.clone()));
             }
 
             let req_id = submit.request_id.clone();
@@ -218,29 +247,40 @@ mod tests {
 
     async fn spawn_mock_server(
         mode: MockServerMode,
-    ) -> (String, Arc<Mutex<Vec<String>>>, Arc<Notify>) {
+    ) -> (
+        String,
+        Arc<Mutex<Vec<String>>>,
+        Arc<Mutex<Vec<(i32, Vec<wire::MultimodalItem>)>>>,
+        Arc<Notify>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let cancelled = Arc::new(Mutex::new(Vec::new()));
+        let seen_mm = Arc::new(Mutex::new(Vec::new()));
         let notify = Arc::new(Notify::new());
         let svc = MockInferServer {
             active_ids: Arc::new(Mutex::new(HashSet::new())),
             cancelled_ids: cancelled.clone(),
+            seen_mm: seen_mm.clone(),
             cancel_notify: notify.clone(),
             mode,
         };
         tokio::spawn(async move {
             let _ = tonic::transport::Server::builder()
-                .add_service(RequestServiceServer::new(svc))
+                .add_service(
+                    RequestServiceServer::new(svc)
+                        .max_decoding_message_size(usize::MAX)
+                        .max_encoding_message_size(usize::MAX),
+                )
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await;
         });
-        (addr, cancelled, notify)
+        (addr, cancelled, seen_mm, notify)
     }
 
     #[tokio::test]
     async fn grpc_client_streams_eos_and_handoff_cleanly() {
-        let (addr1, _, _) = spawn_mock_server(MockServerMode::NormalEos).await;
+        let (addr1, _, _, _) = spawn_mock_server(MockServerMode::NormalEos).await;
         let client = GrpcInferClient::new(TransportConfig::default());
         let mut stream = client
             .open_stream(
@@ -253,6 +293,7 @@ mod tests {
                     stage: InferStage::Prefill,
                     remote_kv: None,
                     sampling: None,
+                    multimodal_items: Vec::new(),
                 },
             )
             .await
@@ -269,7 +310,7 @@ mod tests {
         );
         assert!(stream.next_event().await.is_none());
 
-        let (addr2, _, _) = spawn_mock_server(MockServerMode::HandoffThenClose).await;
+        let (addr2, _, _, _) = spawn_mock_server(MockServerMode::HandoffThenClose).await;
         let mut p_stream = client
             .open_stream(
                 &addr2,
@@ -281,6 +322,7 @@ mod tests {
                     stage: InferStage::Prefill,
                     remote_kv: None,
                     sampling: None,
+                    multimodal_items: Vec::new(),
                 },
             )
             .await
@@ -300,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_stream_before_terminal_sends_cancel_request() {
-        let (addr, cancelled, notify) = spawn_mock_server(MockServerMode::WaitForCancel).await;
+        let (addr, cancelled, _, notify) = spawn_mock_server(MockServerMode::WaitForCancel).await;
         let client = GrpcInferClient::new(TransportConfig::default());
 
         {
@@ -315,6 +357,7 @@ mod tests {
                         stage: InferStage::Decode,
                         remote_kv: None,
                         sampling: None,
+                        multimodal_items: Vec::new(),
                     },
                 )
                 .await
@@ -336,7 +379,7 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_request_id_maps_to_non_retryable_and_dead_addr_to_retryable() {
-        let (addr, _, _) = spawn_mock_server(MockServerMode::WaitForCancel).await;
+        let (addr, _, _, _) = spawn_mock_server(MockServerMode::WaitForCancel).await;
         let client = GrpcInferClient::new(TransportConfig::default());
 
         let _first = client
@@ -350,6 +393,7 @@ mod tests {
                     stage: InferStage::Prefill,
                     remote_kv: None,
                     sampling: None,
+                    multimodal_items: Vec::new(),
                 },
             )
             .await
@@ -366,6 +410,7 @@ mod tests {
                     stage: InferStage::Prefill,
                     remote_kv: None,
                     sampling: None,
+                    multimodal_items: Vec::new(),
                 },
             )
             .await
@@ -384,11 +429,75 @@ mod tests {
                     stage: InferStage::Prefill,
                     remote_kv: None,
                     sampling: None,
+                    multimodal_items: Vec::new(),
                 },
             )
             .await
             .err()
             .expect("unreachable addr must fail");
         assert!(dead_err.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn multimodal_items_forward_large_payload_on_prefill_and_strip_on_decode() {
+        let (addr, _, seen_mm, _) = spawn_mock_server(MockServerMode::NormalEos).await;
+        let client = GrpcInferClient::new(TransportConfig::default());
+        let big_payload = Arc::new(vec![0xABu8; 5 * 1024 * 1024]); // 5 MiB > tonic 4 MiB default
+        let mm = InferMultimodalItem {
+            mm_hash: [0x42u8; 32],
+            offset: 10,
+            length: 64,
+            payload: big_payload.clone(),
+        };
+
+        let mut p_stream = client
+            .open_stream(
+                &addr,
+                InferSubmit {
+                    request_id: "gw-mm-prefill".into(),
+                    prompt_token_ids: Arc::new(vec![163605; 80]),
+                    max_new_tokens: 8,
+                    eos_token_ids: vec![],
+                    stage: InferStage::Prefill,
+                    remote_kv: None,
+                    sampling: None,
+                    multimodal_items: vec![mm.clone()],
+                },
+            )
+            .await
+            .unwrap();
+        while p_stream.next_event().await.is_some() {}
+
+        let mut d_stream = client
+            .open_stream(
+                &addr,
+                InferSubmit {
+                    request_id: "gw-mm-decode".into(),
+                    prompt_token_ids: Arc::new(vec![163605; 80]),
+                    max_new_tokens: 8,
+                    eos_token_ids: vec![],
+                    stage: InferStage::Decode,
+                    remote_kv: None,
+                    sampling: None,
+                    multimodal_items: vec![mm],
+                },
+            )
+            .await
+            .unwrap();
+        while d_stream.next_event().await.is_some() {}
+
+        let recorded = seen_mm.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, wire::Stage::Prefill as i32);
+        assert_eq!(recorded[0].1[0].mm_hash, vec![0x42u8; 32]);
+        assert_eq!(recorded[0].1[0].offset, 10);
+        assert_eq!(recorded[0].1[0].length, 64);
+        assert_eq!(recorded[0].1[0].payload.len(), 5 * 1024 * 1024);
+
+        assert_eq!(recorded[1].0, wire::Stage::Decode as i32);
+        assert_eq!(recorded[1].1[0].mm_hash, vec![0x42u8; 32]);
+        assert_eq!(recorded[1].1[0].offset, 10);
+        assert_eq!(recorded[1].1[0].length, 64);
+        assert!(recorded[1].1[0].payload.is_empty(), "Decode handoff must strip multimodal payload");
     }
 }

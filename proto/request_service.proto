@@ -33,6 +33,13 @@ message SamplingParams {
   optional int64 seed = 4;
 }
 
+message MultimodalItem {
+  bytes mm_hash = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+  bytes payload = 4;
+}
+
 message SubmitRequest {
   string request_id = 1;
   repeated int32 prompt_token_ids = 2;
@@ -41,6 +48,7 @@ message SubmitRequest {
   Stage entry_stage = 5;
   RemoteKVHint remote_kv = 6;
   SamplingParams sampling = 7;
+  repeated MultimodalItem multimodal_items = 8;
 }
 
 message CancelRequest {

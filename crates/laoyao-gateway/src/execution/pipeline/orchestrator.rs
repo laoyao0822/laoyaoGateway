@@ -405,6 +405,7 @@ async fn run_attempt(
         .map_err(StepAbort::Fatal)?;
 
     // `prefill` (and its LoadGuard) is moved into `run_stage` and dropped before Decode starts.
+    let prefill_id = prefill.instance_id.clone();
     let prefill_hint = prefill.remote_kv_hint.take();
     let handoff_hint = match run_stage(
         env,
@@ -417,7 +418,15 @@ async fn run_attempt(
     )
     .await?
     {
-        StageOutcome::Finished(reason) => return Ok(reason),
+        StageOutcome::Finished(reason) => {
+            env.control.record_completed_turn(
+                &ctx.variant,
+                &prefill_id,
+                ctx.prompt_token_ids.as_slice(),
+                &ctx.emitted_token_ids,
+            );
+            return Ok(reason);
+        }
         StageOutcome::HandoffComplete(hint) => hint,
     };
 
@@ -426,6 +435,7 @@ async fn run_attempt(
         .select_decode(&ctx.variant, ctx.prompt_len(), excluded)
         .await
         .map_err(StepAbort::Fatal)?;
+    let decode_id = decode.instance_id.clone();
 
     match run_stage(
         env,
@@ -438,7 +448,15 @@ async fn run_attempt(
     )
     .await?
     {
-        StageOutcome::Finished(reason) => Ok(reason),
+        StageOutcome::Finished(reason) => {
+            env.control.record_completed_turn(
+                &ctx.variant,
+                &decode_id,
+                ctx.prompt_token_ids.as_slice(),
+                &ctx.emitted_token_ids,
+            );
+            Ok(reason)
+        }
         StageOutcome::HandoffComplete(_) => unreachable!("allow_handoff is false"),
     }
 }
@@ -461,6 +479,7 @@ async fn run_stage(
         stage,
         remote_kv,
         sampling: InferSampling::from_params(&env.req.sampling),
+        multimodal_items: Vec::new(),
     };
     let mut stream = env
         .client

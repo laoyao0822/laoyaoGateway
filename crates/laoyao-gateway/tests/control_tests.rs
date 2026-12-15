@@ -1129,3 +1129,161 @@ async fn full_stack_execution_control_state_pd_failover_e2e() {
         assert_eq!(lv.local_inflight_reqs, 0, "{id} leaked LoadGuard");
     }
 }
+
+#[tokio::test]
+async fn reverse_dp_and_pp_prefix_pull_hints_select_deepest_healthy_kv_holder() {
+    let clock = StateClock::manual(1_000, 1_700_000_000_000);
+    let state = make_state(clock.clone());
+    let v1 = make_variant("kimi", "v1");
+
+    state
+        .replace_topology(
+            1,
+            FullTopology {
+                routes: vec![LogicalModelSpec {
+                    logical_model: "kimi".into(),
+                    default_variant: v1.clone(),
+                    weighted_variants: vec![(v1.clone(), 100)],
+                    allow_explicit_version: true,
+                    variant_assets: make_asset_map(&[v1.clone()]),
+                    created: 1,
+                }],
+                instances: vec![
+                    make_spec(
+                        "p1",
+                        "10.0.0.1:50051",
+                        Some("10.0.0.1:50051"),
+                        InstanceRole::Prefill,
+                        v1.clone(),
+                    ),
+                    make_spec(
+                        "p2",
+                        "10.0.0.2:50051",
+                        Some("10.0.0.2:50051"),
+                        InstanceRole::Prefill,
+                        v1.clone(),
+                    ),
+                    make_spec(
+                        "d1",
+                        "10.0.0.10:50051",
+                        Some("10.0.0.10:50051"),
+                        InstanceRole::Decode,
+                        v1.clone(),
+                    ),
+                ],
+                peers: vec![],
+            },
+        )
+        .await;
+    state.set_ready();
+
+    let now = clock.mono_now_ms();
+    // Make p1 lighter than p2 initially so Turn 1 lands on p1.
+    state.runtime.instances.get("p1").unwrap().apply_remote_metrics(
+        RemoteMetrics { running_reqs: 0, kv_cache_usage_bps: 1_000, ..Default::default() },
+        now,
+    );
+    state.runtime.instances.get("p2").unwrap().apply_remote_metrics(
+        RemoteMetrics { running_reqs: 4, kv_cache_usage_bps: 3_000, ..Default::default() },
+        now,
+    );
+    state.runtime.instances.get("d1").unwrap().apply_remote_metrics(
+        RemoteMetrics { running_reqs: 1, kv_cache_usage_bps: 2_000, ..Default::default() },
+        now,
+    );
+    state.refresh_pool_views();
+
+    let control = GatewayControlPlane::new(state.clone(), ControlConfig::default());
+
+    // Turn 1: 300-token prompt lands on p1 (records 256-token checkpoint on p1);
+    // Decode d1 generates 300 assistant tokens -> record_completed_turn indexes 512 tokens on d1!
+    let turn1_prompt: Vec<i32> = (1..=300).collect();
+    let turn1_emitted: Vec<i32> = (1001..=1300).collect();
+    let s1 = control
+        .select_prefill("kimi", &v1, Some("s-multi"), &turn1_prompt, &[])
+        .await
+        .unwrap();
+    assert_eq!(s1.instance_id, "p1");
+    assert!(s1.remote_kv_hint.is_none());
+    drop(s1);
+
+    control.record_completed_turn(&v1, "d1", &turn1_prompt, &turn1_emitted);
+
+    // Turn 2: [turn1_prompt + turn1_emitted + turn2_user]
+    let mut turn2_prompt = Vec::with_capacity(650);
+    turn2_prompt.extend_from_slice(&turn1_prompt);
+    turn2_prompt.extend_from_slice(&turn1_emitted);
+    turn2_prompt.extend(2001..=2050);
+
+    // 2a. Session-pinned Turn 2 stays on p1, AND attaches reverse D→P PrefixPull(d1) because
+    //     d1 holds 512 matched tokens (> p1's 256)!
+    let s2_sess = control
+        .select_prefill("kimi", &v1, Some("s-multi"), &turn2_prompt, &[])
+        .await
+        .unwrap();
+    assert_eq!(s2_sess.instance_id, "p1");
+    assert_eq!(
+        s2_sess.remote_kv_hint,
+        Some(RemoteKvHint::prefix_pull("10.0.0.10:50051")),
+        "session-pinned Turn 2 must pull deeper Turn-1 assistant KV from Decode d1"
+    );
+    drop(s2_sess);
+
+    // 2b. Stateless Turn 2 (no session_id) also discovers d1 as deeper source via PrefixIndex.
+    //     First simulate a fresh prompt that only d1 has at 512 while p1/p2 have at most 256:
+    let mut turn2_fresh = Vec::with_capacity(650);
+    turn2_fresh.extend_from_slice(&turn1_prompt);
+    turn2_fresh.extend_from_slice(&turn1_emitted);
+    turn2_fresh.extend(3001..=3050);
+    // Clear p1's newly written 512 block by testing against an idle p2 when p1 is overloaded.
+    state.runtime.instances.get("p1").unwrap().apply_remote_metrics(
+        RemoteMetrics { running_reqs: 30, kv_cache_usage_bps: 9_200, ..Default::default() },
+        now,
+    );
+    state.runtime.instances.get("p2").unwrap().apply_remote_metrics(
+        RemoteMetrics { running_reqs: 0, kv_cache_usage_bps: 500, ..Default::default() },
+        now,
+    );
+    state.refresh_pool_views();
+
+    let s2_stateless = control
+        .select_prefill("kimi", &v1, None, &turn2_fresh, &[])
+        .await
+        .unwrap();
+    assert_eq!(s2_stateless.instance_id, "p2", "overloaded p1 loses to idle p2");
+    assert_eq!(
+        s2_stateless.remote_kv_hint,
+        Some(RemoteKvHint::prefix_pull("10.0.0.10:50051")),
+        "idle p2 pulls deepest prefix from healthy Decode d1"
+    );
+    drop(s2_stateless);
+
+    // 2c. P→P PrefixPull: if d1 becomes unhealthy (circuit Open), stateless offload onto a fresh
+    //     Prefill skips dead d1 and pulls from p1 instead!
+    let c_cfg = CircuitConfig {
+        failure_threshold: 1,
+        open_duration_ms: 10_000,
+    };
+    state
+        .runtime
+        .instances
+        .get("d1")
+        .unwrap()
+        .record_retryable_failure(now, &c_cfg);
+    // Exclude p2 so a new prompt hitting only p1's cached prefix routes to p2 without p2 owning it yet:
+    let turn1_alt_prompt: Vec<i32> = (5001..=5300).collect();
+    state
+        .affinity
+        .prefixes
+        .record_local(&v1, &turn1_alt_prompt, "p1", state.now());
+    let s3_pp = control
+        .select_prefill("kimi", &v1, None, &turn1_alt_prompt, &[])
+        .await
+        .unwrap();
+    assert_eq!(s3_pp.instance_id, "p2");
+    assert_eq!(
+        s3_pp.remote_kv_hint,
+        Some(RemoteKvHint::prefix_pull("10.0.0.1:50051")),
+        "stateless PrefixAware offload from overloaded p1 to idle p2 attaches P→P PrefixPull(p1)"
+    );
+}
