@@ -1,11 +1,11 @@
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use laoyao_text::{
     create_stream_parser, IncrementalDetokenizer, ParsedDelta, ParserKind, StopSequenceMatcher,
     StreamParser,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::control::{
@@ -19,8 +19,10 @@ use crate::execution::transport::{
 };
 use crate::protocol::internal::{
     DeploymentMode, FinishReason, GatewayError, InferenceRequest, RemoteKvHint, RequestInput,
-    StreamEvent, TokenId, TokenizeRequest, TokenizeResult, ToolCallDelta, Usage,
+    ResponseHeaderMeta, StreamEvent, TokenId, TokenizeRequest, TokenizeResult, ToolCallDelta,
+    Usage,
 };
+use crate::state::RequestTelemetry;
 
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -49,6 +51,7 @@ pub struct StartedInference {
     pub request_id: String,
     pub model: String,
     pub created: u64,
+    pub header_meta: ResponseHeaderMeta,
     pub events: mpsc::Receiver<StreamEvent>,
 }
 
@@ -56,6 +59,7 @@ pub struct PipelineOrchestrator {
     control: Arc<dyn ControlPlane>,
     client: Arc<dyn InferClient>,
     text_runner: Arc<TextRunner>,
+    telemetry: Arc<RequestTelemetry>,
     config: PipelineConfig,
 }
 
@@ -70,12 +74,22 @@ impl PipelineOrchestrator {
             control,
             client,
             text_runner,
+            telemetry: Arc::new(RequestTelemetry::new()),
             config,
         }
     }
 
+    pub fn with_telemetry(mut self, telemetry: Arc<RequestTelemetry>) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
     pub fn control(&self) -> &Arc<dyn ControlPlane> {
         &self.control
+    }
+
+    pub fn telemetry(&self) -> &Arc<RequestTelemetry> {
+        &self.telemetry
     }
 
     /// Short path for `/v1/tokenize`: resolves model assets and encodes on the CPU pool
@@ -85,70 +99,126 @@ impl PipelineOrchestrator {
             .control
             .resolve_assets_for_tokenize(&req.logical_model, req.explicit_version.as_deref())
             .await?;
-        let token_ids = self.text_runner.encode_input(assets, req.input).await?;
-        let count = token_ids.len();
+        let cancel = CancellationToken::new();
+        let encoded = self
+            .text_runner
+            .encode_input(assets, req.input, &cancel)
+            .await?;
+        let count = encoded.token_ids.len();
         Ok(TokenizeResult {
             model: req.logical_model,
-            token_ids: token_ids.as_ref().clone(),
+            token_ids: encoded.token_ids.as_ref().clone(),
             count,
         })
     }
 
-    /// Two-step synchronous entry before committing HTTP 200 streaming headers:
+    /// Synchronous entry before committing HTTP 200 streaming headers:
     /// 1) Admit and lock `ModelVariant` via `control/`;
-    /// 2) Render template and tokenize on the isolated CPU pool;
-    /// 3) Spawn the decoupled background execution task feeding a bounded `mpsc` channel.
+    /// 2) Fetch images (if any), preprocess vision inputs, render template and tokenize on CPU pool;
+    /// 3) Enforce `max_model_len` + `max_new_tokens` budget before touching inference backends;
+    /// 4) Spawn the background execution task and wait until Prefill/first-event header metadata
+    ///    (cache write tokens & TTL tier, after any pre-first-token retries) is ready or fails fast.
     pub async fn start_inference(
         &self,
-        req: InferenceRequest,
+        mut req: InferenceRequest,
         cancel_token: CancellationToken,
     ) -> Result<StartedInference, GatewayError> {
-        let admitted = self
+        let admitted = match self
             .control
             .admit_and_resolve_variant(
                 &req.logical_model,
                 req.explicit_version.as_deref(),
                 req.session_id.as_deref(),
             )
-            .await?;
+            .await
+        {
+            Ok(a) => a,
+            Err(err) => {
+                self.telemetry.record_outcome(
+                    &req.logical_model,
+                    req.explicit_version.as_deref().unwrap_or("unknown"),
+                    err.status_code().as_u16(),
+                    err.error_type(),
+                );
+                return Err(err);
+            }
+        };
 
-        let prompt_token_ids = self
+        let model_name = req.logical_model.clone();
+        let version_name = admitted.variant.weight_version.clone();
+
+        let encoded = match self
             .text_runner
-            .encode_input(admitted.assets.clone(), req.input.clone())
-            .await?;
+            .encode_input(admitted.assets.clone(), req.input.clone(), &cancel_token)
+            .await
+            .and_then(|enc| {
+                validate_context_budget(
+                    enc.token_ids.len(),
+                    admitted.assets.max_context_tokens(),
+                    &mut req.sampling,
+                )?;
+                Ok(enc)
+            }) {
+            Ok(e) => e,
+            Err(err) => {
+                self.telemetry.record_outcome(
+                    &model_name,
+                    &version_name,
+                    err.status_code().as_u16(),
+                    err.error_type(),
+                );
+                return Err(err);
+            }
+        };
 
         let ctx = RequestContext::new(
             self.config.node_id.clone(),
-            req.logical_model.clone(),
+            model_name.clone(),
             admitted.variant,
             admitted.assets,
-            prompt_token_ids,
-            cancel_token,
+            encoded.token_ids,
+            encoded.multimodal_items,
+            cancel_token.clone(),
         );
 
         let request_id = ctx.request_id.clone();
-        let model = req.logical_model.clone();
         let created = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
         let (tx, rx) = mpsc::channel(self.config.event_channel_capacity.max(8));
+        let (ready_tx, ready_rx) = oneshot::channel();
 
         let control = self.control.clone();
         let client = self.client.clone();
+        let telemetry = self.telemetry.clone();
         let config = self.config.clone();
         let mode = admitted.mode;
         let permit = admitted.permit;
 
         tokio::spawn(async move {
-            run_request_task(control, client, config, mode, permit, ctx, req, tx).await;
+            run_request_task(
+                control, client, telemetry, config, mode, permit, ctx, req, tx, ready_tx,
+            )
+            .await;
         });
+
+        let header_meta = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(GatewayError::Cancelled),
+            res = ready_rx => match res {
+                Ok(Ok(meta)) => meta,
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(GatewayError::Cancelled),
+            },
+        };
 
         Ok(StartedInference {
             request_id,
-            model,
+            model: model_name,
             created,
+            header_meta,
             events: rx,
         })
     }
@@ -186,7 +256,8 @@ impl OutputPipeline {
         &mut self,
         text: &str,
         ctx: &mut RequestContext,
-        tx: &mpsc::Sender<StreamEvent>,
+        env: &AttemptEnv<'_>,
+        ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
     ) -> Result<bool, StepAbort> {
         if text.is_empty() {
             return Ok(false);
@@ -194,7 +265,7 @@ impl OutputPipeline {
         let step = self.stop_matcher.push(text);
         if !step.emitted.is_empty() {
             let deltas = self.parser.push(&step.emitted);
-            emit_deltas(deltas, ctx, tx, self.client_write_timeout).await?;
+            emit_deltas(deltas, ctx, env, ready_tx, self.client_write_timeout).await?;
         }
         Ok(step.hit_stop)
     }
@@ -203,47 +274,72 @@ impl OutputPipeline {
         &mut self,
         tokens: &[TokenId],
         ctx: &mut RequestContext,
-        tx: &mpsc::Sender<StreamEvent>,
+        env: &AttemptEnv<'_>,
+        ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
     ) -> Result<bool, StepAbort> {
         if tokens.is_empty() {
             return Ok(false);
+        }
+        if ctx.first_token_at.is_none() {
+            let now = Instant::now();
+            ctx.first_token_at = Some(now);
+            env.telemetry.record_ttft(
+                &ctx.logical_model,
+                &ctx.variant.weight_version,
+                now.duration_since(ctx.started_at),
+            );
         }
         ctx.emitted_token_ids.extend_from_slice(tokens);
         let piece = self
             .detokenizer
             .push_tokens(tokens)
             .map_err(|e| StepAbort::Fatal(GatewayError::Internal(e.to_string())))?;
-        self.push_text(&piece, ctx, tx).await
+        self.push_text(&piece, ctx, env, ready_tx).await
     }
 
     async fn flush_all(
         &mut self,
         ctx: &mut RequestContext,
-        tx: &mpsc::Sender<StreamEvent>,
+        env: &AttemptEnv<'_>,
+        ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
     ) -> Result<(), StepAbort> {
         let tail_utf8 = self
             .detokenizer
             .flush()
             .map_err(|e| StepAbort::Fatal(GatewayError::Internal(e.to_string())))?;
-        self.push_text(&tail_utf8, ctx, tx).await?;
+        self.push_text(&tail_utf8, ctx, env, ready_tx).await?;
         let tail_stop = self.stop_matcher.flush();
         if !tail_stop.is_empty() {
             let deltas = self.parser.push(&tail_stop);
-            emit_deltas(deltas, ctx, tx, self.client_write_timeout).await?;
+            emit_deltas(deltas, ctx, env, ready_tx, self.client_write_timeout).await?;
         }
         let tail_parsed = self.parser.finish();
-        emit_deltas(tail_parsed, ctx, tx, self.client_write_timeout).await
+        emit_deltas(tail_parsed, ctx, env, ready_tx, self.client_write_timeout).await
+    }
+}
+
+fn commit_headers(
+    ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
+    ctx: &RequestContext,
+    env: &AttemptEnv<'_>,
+) {
+    if let Some(tx) = ready_tx.take() {
+        let _ = tx.send(Ok(ctx.response_header_meta(env.req.cache_ttl_tier)));
     }
 }
 
 async fn emit_deltas(
     deltas: Vec<ParsedDelta>,
     ctx: &mut RequestContext,
-    tx: &mpsc::Sender<StreamEvent>,
+    env: &AttemptEnv<'_>,
+    ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
     client_write_timeout: Duration,
 ) -> Result<(), StepAbort> {
     for delta in deltas {
-        ctx.first_token_sent = true;
+        if !ctx.first_token_sent {
+            ctx.first_token_sent = true;
+            commit_headers(ready_tx, ctx, env);
+        }
         let evt = match delta {
             ParsedDelta::Reasoning(r) => StreamEvent::ReasoningDelta(r),
             ParsedDelta::Content(c) => StreamEvent::ContentDelta(c),
@@ -262,7 +358,7 @@ async fn emit_deltas(
             }
         };
         if !matches!(
-            tokio::time::timeout(client_write_timeout, tx.send(evt)).await,
+            tokio::time::timeout(client_write_timeout, env.tx.send(evt)).await,
             Ok(Ok(()))
         ) {
             return Err(StepAbort::ClientDisconnected);
@@ -288,10 +384,46 @@ enum StageOutcome {
 struct AttemptEnv<'a> {
     control: &'a Arc<dyn ControlPlane>,
     client: &'a Arc<dyn InferClient>,
+    telemetry: &'a Arc<RequestTelemetry>,
     config: &'a PipelineConfig,
     deadline: tokio::time::Instant,
     req: &'a InferenceRequest,
     tx: &'a mpsc::Sender<StreamEvent>,
+}
+
+fn validate_context_budget(
+    prompt_len: usize,
+    max_ctx: usize,
+    sampling: &mut crate::protocol::internal::SamplingParams,
+) -> Result<(), GatewayError> {
+    if max_ctx == 0 {
+        return Ok(());
+    }
+    if prompt_len >= max_ctx {
+        return Err(GatewayError::InvalidRequest(format!(
+            "prompt length {prompt_len} exceeds or equals model max_model_len {max_ctx}"
+        )));
+    }
+    let remaining = (max_ctx - prompt_len) as u64;
+    if sampling.explicit_max_tokens {
+        if sampling.max_new_tokens > remaining {
+            return Err(GatewayError::InvalidRequest(format!(
+                "requested max_tokens ({}) + prompt_tokens ({prompt_len}) exceeds model max_model_len ({max_ctx}); maximum allowed completion tokens is {remaining}",
+                sampling.max_new_tokens
+            )));
+        }
+    } else {
+        sampling.max_new_tokens = sampling.max_new_tokens.min(remaining);
+        if let Some(min_t) = sampling.min_tokens {
+            if min_t > sampling.max_new_tokens {
+                return Err(GatewayError::InvalidRequest(format!(
+                    "min_tokens ({min_t}) exceeds remaining context budget ({})",
+                    sampling.max_new_tokens
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_eos_list(ctx: &RequestContext, req: &InferenceRequest) -> Vec<TokenId> {
@@ -316,30 +448,52 @@ fn map_infer_error(instance_id: &str, err: InferError) -> StepAbort {
     }
 }
 
+fn deliver_error(
+    ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
+    tx: &mpsc::Sender<StreamEvent>,
+    err: GatewayError,
+) {
+    if let Some(rtx) = ready_tx.take() {
+        let _ = rtx.send(Err(err));
+    } else {
+        let _ = tx.try_send(StreamEvent::Error(err));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_request_task(
     control: Arc<dyn ControlPlane>,
     client: Arc<dyn InferClient>,
+    telemetry: Arc<RequestTelemetry>,
     config: PipelineConfig,
     mode: DeploymentMode,
     _permit: AdmissionPermit,
     mut ctx: RequestContext,
     req: InferenceRequest,
     tx: mpsc::Sender<StreamEvent>,
+    ready_tx: oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>,
 ) {
     let env = AttemptEnv {
         control: &control,
         client: &client,
+        telemetry: &telemetry,
         config: &config,
         deadline: tokio::time::Instant::now() + config.request_timeout,
         req: &req,
         tx: &tx,
     };
+    let mut ready_tx = Some(ready_tx);
     let mut excluded: Vec<String> = Vec::new();
     let mut attempt: usize = 0;
 
     loop {
         if ctx.cancel_token.is_cancelled() || tx.is_closed() {
+            telemetry.record_outcome(
+                &ctx.logical_model,
+                &ctx.variant.weight_version,
+                499,
+                "cancelled_error",
+            );
             return;
         }
         if attempt > 0 {
@@ -358,14 +512,55 @@ async fn run_request_task(
             config.client_write_timeout,
         );
 
-        match run_attempt(&env, mode, &excluded, &mut ctx, &mut output).await {
+        match run_attempt(&env, mode, &excluded, &mut ctx, &mut output, &mut ready_tx).await {
             Ok(finish_reason) => {
-                let usage = Usage::new(ctx.prompt_len(), ctx.emitted_token_ids.len());
-                let _ = tx.send(StreamEvent::Usage(usage)).await;
+                commit_headers(&mut ready_tx, &ctx, &env);
+                let cu = ctx.effective_cache_usage(req.cache_ttl_tier);
+                let header_meta = ctx.response_header_meta(req.cache_ttl_tier);
+                let usage = Usage::with_cache(
+                    ctx.prompt_len(),
+                    ctx.emitted_token_ids.len(),
+                    cu.cached_tokens,
+                    cu.cache_write_tokens,
+                );
+                if let Some(first_at) = ctx.first_token_at {
+                    let emitted = ctx.emitted_token_ids.len();
+                    if emitted > 1 {
+                        let decode_dur = Instant::now().duration_since(first_at);
+                        let tpot = decode_dur.div_f64((emitted - 1) as f64);
+                        telemetry.record_tpot(
+                            &ctx.logical_model,
+                            &ctx.variant.weight_version,
+                            tpot,
+                        );
+                    }
+                }
+                telemetry.record_tokens(
+                    &ctx.logical_model,
+                    &ctx.variant.weight_version,
+                    ctx.prompt_len() as u64,
+                    ctx.emitted_token_ids.len() as u64,
+                    cu,
+                );
+                telemetry.record_outcome(
+                    &ctx.logical_model,
+                    &ctx.variant.weight_version,
+                    200,
+                    "none",
+                );
+                let _ = tx
+                    .send(StreamEvent::Usage { usage, header_meta })
+                    .await;
                 let _ = tx.send(StreamEvent::Finish(finish_reason)).await;
                 return;
             }
             Err(StepAbort::ClientDisconnected) => {
+                telemetry.record_outcome(
+                    &ctx.logical_model,
+                    &ctx.variant.weight_version,
+                    499,
+                    "cancelled_error",
+                );
                 ctx.cancel_token.cancel();
                 return;
             }
@@ -376,15 +571,31 @@ async fn run_request_task(
                     && decision == RetryDecision::Retry
                     && attempt < config.max_retries
                 {
+                    telemetry.record_pre_first_token_retry(
+                        &ctx.logical_model,
+                        &ctx.variant.weight_version,
+                    );
                     excluded.push(instance_id);
                     attempt += 1;
                     continue;
                 }
-                let _ = tx.send(StreamEvent::Error(err)).await;
+                telemetry.record_outcome(
+                    &ctx.logical_model,
+                    &ctx.variant.weight_version,
+                    err.status_code().as_u16(),
+                    err.error_type(),
+                );
+                deliver_error(&mut ready_tx, &tx, err);
                 return;
             }
             Err(StepAbort::Fatal(err)) => {
-                let _ = tx.send(StreamEvent::Error(err)).await;
+                telemetry.record_outcome(
+                    &ctx.logical_model,
+                    &ctx.variant.weight_version,
+                    err.status_code().as_u16(),
+                    err.error_type(),
+                );
+                deliver_error(&mut ready_tx, &tx, err);
                 return;
             }
         }
@@ -397,6 +608,7 @@ async fn run_attempt(
     excluded: &[String],
     ctx: &mut RequestContext,
     output: &mut OutputPipeline,
+    ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
 ) -> Result<FinishReason, StepAbort> {
     let mut prefill = env
         .control
@@ -405,6 +617,7 @@ async fn run_attempt(
             &ctx.variant,
             env.req.session_id.as_deref(),
             ctx.prompt_token_ids.as_slice(),
+            &ctx.mm_spans,
             excluded,
         )
         .await
@@ -419,8 +632,10 @@ async fn run_attempt(
         InferStage::Prefill,
         prefill_hint,
         mode == DeploymentMode::Disaggregated,
+        None,
         ctx,
         output,
+        ready_tx,
     )
     .await?
     {
@@ -430,12 +645,14 @@ async fn run_attempt(
                 &prefill_id,
                 ctx.prompt_token_ids.as_slice(),
                 &ctx.emitted_token_ids,
+                &ctx.mm_spans,
             );
             return Ok(reason);
         }
         StageOutcome::HandoffComplete(hint) => hint,
     };
 
+    let handoff_started_at = Instant::now();
     let decode = env
         .control
         .select_decode(&ctx.variant, ctx.prompt_len(), excluded)
@@ -449,8 +666,10 @@ async fn run_attempt(
         InferStage::Decode,
         handoff_hint,
         false,
+        Some(handoff_started_at),
         ctx,
         output,
+        ready_tx,
     )
     .await?
     {
@@ -460,6 +679,7 @@ async fn run_attempt(
                 &decode_id,
                 ctx.prompt_token_ids.as_slice(),
                 &ctx.emitted_token_ids,
+                &ctx.mm_spans,
             );
             Ok(reason)
         }
@@ -467,14 +687,17 @@ async fn run_attempt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_stage(
     env: &AttemptEnv<'_>,
     selected: SelectedInstance,
     stage: InferStage,
     remote_kv: Option<RemoteKvHint>,
     allow_handoff: bool,
+    mut handoff_started_at: Option<Instant>,
     ctx: &mut RequestContext,
     output: &mut OutputPipeline,
+    ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
 ) -> Result<StageOutcome, StepAbort> {
     let id = &selected.instance_id;
     let submit = InferSubmit {
@@ -485,7 +708,8 @@ async fn run_stage(
         stage,
         remote_kv,
         sampling: InferSampling::from_params(&env.req.sampling),
-        multimodal_items: Vec::new(),
+        multimodal_items: ctx.multimodal_items.clone(),
+        cache_ttl_tier: env.req.cache_ttl_tier,
     };
     let mut stream = env
         .client
@@ -534,10 +758,25 @@ async fn run_stage(
             }
             Some(Err(err)) => return Err(map_infer_error(id, err)),
             Some(Ok(ev)) => {
-                if output.push_tokens(&ev.new_token_ids, ctx, env.tx).await? {
+                if let Some(started_at) = handoff_started_at.take() {
+                    env.telemetry.record_pd_handoff(
+                        &ctx.logical_model,
+                        &ctx.variant.weight_version,
+                        Instant::now().duration_since(started_at),
+                    );
+                }
+                // Capture Prefill/Hybrid cache usage BEFORE emitting deltas so SSE 200 headers
+                // carry exact `Msh-Usage-Cache-Write-Tokens-{5m,1h}` and survive P->D handoff.
+                if let Some(cu) = ev.cache_usage {
+                    ctx.record_cache_usage(cu, env.req.cache_ttl_tier);
+                }
+                if output
+                    .push_tokens(&ev.new_token_ids, ctx, env, ready_tx)
+                    .await?
+                {
                     stream.cancel();
                     let tail = output.parser.finish();
-                    emit_deltas(tail, ctx, env.tx, env.config.client_write_timeout).await?;
+                    emit_deltas(tail, ctx, env, ready_tx, env.config.client_write_timeout).await?;
                     env.control.report_outcome(id, InstanceOutcome::Success);
                     return Ok(StageOutcome::Finished(FinishReason::StopSequence));
                 }
@@ -560,10 +799,12 @@ async fn run_stage(
                             )))
                         }
                         InferCompletion::Finish(reason) => {
-                            output.flush_all(ctx, env.tx).await?;
+                            output.flush_all(ctx, env, ready_tx).await?;
                             env.control.report_outcome(id, InstanceOutcome::Success);
                             let mapped = match reason {
-                                InferFinishReason::Eos if ctx.saw_tool_call => FinishReason::ToolCalls,
+                                InferFinishReason::Eos if ctx.saw_tool_call => {
+                                    FinishReason::ToolCalls
+                                }
                                 InferFinishReason::Eos => FinishReason::Eos,
                                 InferFinishReason::Length => FinishReason::Length,
                                 InferFinishReason::Cancelled => FinishReason::Cancelled,
@@ -598,8 +839,9 @@ mod tests {
     use crate::execution::pipeline::text_runner::TextRunnerConfig;
     use crate::execution::transport::{InferEvent, InferStream};
     use crate::protocol::internal::{
-        ChatMessage, ModelVariant, RequestInput, SamplingParams,
+        CacheTtlTier, CacheUsage, ChatMessage, ModelVariant, RequestInput, SamplingParams,
     };
+    use crate::state::MultimodalSpanRef;
 
     struct FakeControl {
         mode: DeploymentMode,
@@ -623,6 +865,7 @@ mod tests {
                 eos_token_ids: vec![163586],
                 max_context_tokens: 4096,
                 thinking_enabled: true,
+                vision: None,
             });
             Self {
                 mode,
@@ -700,6 +943,7 @@ mod tests {
             _variant: &ModelVariant,
             _session_id: Option<&str>,
             _prefix_tokens: &[TokenId],
+            _mm_spans: &[MultimodalSpanRef],
             excluded: &[String],
         ) -> Result<SelectedInstance, GatewayError> {
             let (id, addr) = self
@@ -721,7 +965,6 @@ mod tests {
             _ctx_len: usize,
             excluded: &[String],
         ) -> Result<SelectedInstance, GatewayError> {
-            // Snapshot P load at the exact instant Decode selection runs!
             let p_load = self
                 .active_loads
                 .lock()
@@ -795,6 +1038,7 @@ mod tests {
             logical_model: "kimi-k3.1-pro".into(),
             explicit_version: None,
             session_id: Some("sess-1".into()),
+            cache_ttl_tier: CacheTtlTier::Ttl5m,
             input: RequestInput::Chat {
                 messages: vec![ChatMessage {
                     role: "user".into(),
@@ -807,6 +1051,8 @@ mod tests {
                 tools: vec![],
                 add_generation_prompt: true,
                 thinking: None,
+                tool_choice: None,
+                response_format: None,
             },
             sampling: SamplingParams {
                 max_new_tokens: 64,
@@ -819,7 +1065,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disaggregated_pd_handoff_preserves_request_id_and_releases_p_load_before_d() {
+    async fn disaggregated_pd_handoff_preserves_request_id_cache_usage_and_releases_p_load_before_d()
+    {
         let control = Arc::new(FakeControl::new(DeploymentMode::Disaggregated));
         let seen_submits = Arc::new(Mutex::new(Vec::<(
             String,
@@ -848,6 +1095,11 @@ mod tests {
                                 completion: Some(InferCompletion::HandoffComplete(Some(
                                     RemoteKvHint::request_handoff("10.0.0.1:50051", "exp-1"),
                                 ))),
+                                cache_usage: Some(CacheUsage {
+                                    cached_tokens: 128,
+                                    cache_write_tokens: 64,
+                                    cache_ttl_tier: CacheTtlTier::Ttl1h,
+                                }),
                             }))
                             .await;
                     });
@@ -858,6 +1110,7 @@ mod tests {
                                 request_id: rid.clone(),
                                 new_token_ids: text_to_tokens("<|open|>response<|sep|>你好"),
                                 completion: None,
+                                cache_usage: None,
                             }))
                             .await;
                         let _ = tx
@@ -867,6 +1120,7 @@ mod tests {
                                     "世界<|close|>response<|sep|><|close|>message<|sep|>",
                                 ),
                                 completion: Some(InferCompletion::Finish(InferFinishReason::Eos)),
+                                cache_usage: None,
                             }))
                             .await;
                     });
@@ -883,18 +1137,24 @@ mod tests {
             PipelineConfig::default(),
         );
 
+        let mut req = sample_chat_req(vec![]);
+        req.cache_ttl_tier = CacheTtlTier::Ttl1h;
         let mut started = orch
-            .start_inference(sample_chat_req(vec![]), CancellationToken::new())
+            .start_inference(req, CancellationToken::new())
             .await
             .unwrap();
+        assert_eq!(started.header_meta.cache_ttl_tier, CacheTtlTier::Ttl1h);
+        assert_eq!(started.header_meta.cache_write_tokens, 64);
 
         let mut reasoning = String::new();
         let mut content = String::new();
         let mut finish = None;
+        let mut usage = None;
         while let Some(ev) = started.events.recv().await {
             match ev {
                 StreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
                 StreamEvent::ContentDelta(c) => content.push_str(&c),
+                StreamEvent::Usage { usage: u, .. } => usage = Some(u),
                 StreamEvent::Finish(f) => finish = Some(f),
                 _ => {}
             }
@@ -903,8 +1163,10 @@ mod tests {
         assert_eq!(reasoning, "思考");
         assert_eq!(content, "你好世界");
         assert_eq!(finish, Some(FinishReason::Eos));
+        let u = usage.expect("usage event must carry prefill cache usage");
+        assert_eq!(u.prompt_tokens_details.cached_tokens, 128);
+        assert_eq!(u.prompt_tokens_details.cache_write_tokens, 64);
 
-        // Verify same request_id & HandoffComplete -> RemoteKVHint was forwarded from P -> D.
         let calls = seen_submits.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].2, InferStage::Prefill);
@@ -915,10 +1177,7 @@ mod tests {
             Some(RemoteKvHint::request_handoff("10.0.0.1:50051", "exp-1"))
         );
 
-        // Verify P LoadGuard was dropped BEFORE Decode selection ran!
         assert_eq!(*control.decode_observed_p_load.lock().unwrap(), Some(0));
-
-        // Verify zero leaked permits or loads!
         assert_eq!(control.active_permits.load(Ordering::SeqCst), 0);
         assert_eq!(control.total_active_loads(), 0);
     }
@@ -948,6 +1207,7 @@ mod tests {
                                 "<|close|>think<|sep|><|open|>response<|sep|>ok<|close|>response<|sep|>",
                             ),
                             completion: Some(InferCompletion::Finish(InferFinishReason::Eos)),
+                            cache_usage: None,
                         }))
                         .await;
                 });
@@ -1004,6 +1264,7 @@ mod tests {
                                 "<|close|>think<|sep|><|open|>response<|sep|>hello STOP world",
                             ),
                             completion: None,
+                            cache_usage: None,
                         }))
                         .await;
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1042,7 +1303,6 @@ mod tests {
         assert_eq!(control.active_permits.load(Ordering::SeqCst), 0);
         assert_eq!(control.total_active_loads(), 0);
 
-        // Also test /v1/tokenize short path doesn't touch inference permits.
         let tok_res = orch
             .tokenize(TokenizeRequest {
                 logical_model: "kimi-k3.1-pro".into(),
@@ -1067,7 +1327,6 @@ mod tests {
                 let rid = submit.request_id.clone();
                 let canc = cancelled_c.clone();
                 tokio::spawn(async move {
-                    // Flood more events than the bounded channel capacity (8).
                     let _ = tx
                         .send(Ok(InferEvent {
                             request_id: rid.clone(),
@@ -1075,6 +1334,7 @@ mod tests {
                                 "<|close|>think<|sep|><|open|>response<|sep|>",
                             ),
                             completion: None,
+                            cache_usage: None,
                         }))
                         .await;
                     for _ in 0..32 {
@@ -1083,6 +1343,7 @@ mod tests {
                                 request_id: rid.clone(),
                                 new_token_ids: text_to_tokens("chunk "),
                                 completion: None,
+                                cache_usage: None,
                             }))
                             .await
                             .is_err()
@@ -1110,7 +1371,6 @@ mod tests {
             },
         );
 
-        // Deliberately keep `_started` alive without ever reading from `events`!
         let _started = orch
             .start_inference(sample_chat_req(vec![]), CancellationToken::new())
             .await

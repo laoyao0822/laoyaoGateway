@@ -87,6 +87,8 @@ pub struct StaticVariantConfig {
     pub model_dir: PathBuf,
     #[serde(default)]
     pub asset_revision: u64,
+    #[serde(default)]
+    pub max_model_len: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -195,6 +197,11 @@ pub struct ExecutionTuningConfig {
     pub session_fallback_to_user: bool,
     pub text_cpu_threads: usize,
     pub text_max_queued_jobs: usize,
+    pub max_images_per_request: usize,
+    pub image_fetch_max_concurrency: usize,
+    pub image_fetch_timeout_ms: u64,
+    pub max_image_bytes: usize,
+    pub max_total_image_bytes: usize,
     pub max_pre_first_token_retries: usize,
     pub event_channel_capacity: usize,
     pub slow_client_write_timeout_ms: u64,
@@ -211,6 +218,11 @@ impl Default for ExecutionTuningConfig {
             session_fallback_to_user: true,
             text_cpu_threads: 4,
             text_max_queued_jobs: 256,
+            max_images_per_request: 600,
+            image_fetch_max_concurrency: 16,
+            image_fetch_timeout_ms: 15_000,
+            max_image_bytes: 20 * 1024 * 1024,
+            max_total_image_bytes: 256 * 1024 * 1024,
             max_pre_first_token_retries: 2,
             event_channel_capacity: 64,
             slow_client_write_timeout_ms: 30_000,
@@ -273,6 +285,7 @@ impl StaticTopologyConfig {
                 weighted_variants.push((mv.clone(), v.weight));
                 let mut spec = AssetSpec::new(v.model_dir.clone());
                 spec.asset_revision = v.asset_revision;
+                spec.overrides.max_context_tokens = v.max_model_len;
                 variant_assets.push((mv, spec));
             }
 
@@ -428,6 +441,11 @@ impl GatewayConfig {
         TextRunnerConfig {
             num_threads: self.execution.text_cpu_threads,
             max_queue_depth: self.execution.text_max_queued_jobs,
+            max_images_per_request: self.execution.max_images_per_request,
+            image_fetch_max_concurrency: self.execution.image_fetch_max_concurrency,
+            image_fetch_timeout: Duration::from_millis(self.execution.image_fetch_timeout_ms),
+            max_image_bytes: self.execution.max_image_bytes,
+            max_total_image_bytes: self.execution.max_total_image_bytes,
         }
     }
 

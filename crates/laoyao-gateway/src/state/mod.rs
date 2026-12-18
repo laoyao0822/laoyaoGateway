@@ -1,6 +1,7 @@
 pub mod affinity;
 pub mod runtime;
 pub mod sync;
+pub mod telemetry;
 pub mod topology;
 
 use std::collections::HashMap;
@@ -9,8 +10,9 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub use affinity::{
-    compute_prefix_checkpoints, AffinityStore, PrefixCheckpoint, PrefixConfig, PrefixIndex,
-    SessionAffinityTable, SessionConfig, SessionLookup, PREFIX_DOMAIN_ID, SESSION_DOMAIN_ID,
+    compute_prefix_checkpoints, compute_prefix_checkpoints_with_mm, AffinityStore,
+    MultimodalSpanRef, PrefixCheckpoint, PrefixConfig, PrefixIndex, SessionAffinityTable,
+    SessionConfig, SessionLookup, PREFIX_DOMAIN_ID, SESSION_DOMAIN_ID,
 };
 pub use runtime::{
     default_load_score, CircuitAcquire, CircuitConfig, CircuitState, InferDomainLoad,
@@ -23,6 +25,7 @@ pub use sync::{
     IngestOutcome, PeerCursor, RingConfig, RingGap, SnapshotChunk, Stamp, SyncConfig, SyncDomain,
     SyncHub, SyncRecord, SyncStats,
 };
+pub use telemetry::RequestTelemetry;
 pub use topology::{
     AssetLoaderFn, AssetSpec, ClusterSnapshot, FullTopology, InstanceEntry, InstanceRole,
     InstanceSpec, InstanceStatus, LogicalModelRoute, LogicalModelSpec, ModelAssetStore,
@@ -160,6 +163,7 @@ pub struct GatewayState {
     pub runtime: RuntimeRegistry,
     pub sync: SyncHub,
     pub affinity: AffinityStore,
+    pub telemetry: Arc<RequestTelemetry>,
 }
 
 impl GatewayState {
@@ -194,6 +198,7 @@ impl GatewayState {
             runtime: RuntimeRegistry::new(),
             sync,
             affinity,
+            telemetry: Arc::new(RequestTelemetry::new()),
         }
     }
 

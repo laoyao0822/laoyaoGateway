@@ -7,6 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use futures_util::{Stream, StreamExt};
 use http_body_util::BodyExt;
 use laoyao_gateway::control::{
@@ -19,11 +21,13 @@ use laoyao_gateway::execution::pipeline::{
 };
 use laoyao_gateway::execution::transport::{GrpcInferClient, TransportConfig};
 use laoyao_gateway::protocol::internal::{DeploymentMode, GatewayError, ModelVariant, TokenId};
+use laoyao_gateway::state::{GatewayState, MultimodalSpanRef, StateConfig};
+use laoyao_gateway::workers::maintenance::render_prometheus;
 use laoyao_proto::infer::v1 as wire;
 use laoyao_proto::infer::v1::request_service_server::{RequestService, RequestServiceServer};
 use laoyao_text::{
     ByteMockTokenizer, KimiK3Template, ModelLoadOverrides, ModelTextAssets, ParserKind,
-    TokenizerKind,
+    TokenizerKind, VisionConfig,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -35,9 +39,17 @@ use tower::ServiceExt;
 
 #[derive(Clone)]
 enum MockBackendBehavior {
-    PrefillHandoff { first_tokens: Vec<i32> },
-    DecodeFinish { chunks: Vec<Vec<i32>> },
-    HoldUntilCancelled { first_tokens: Vec<i32> },
+    PrefillHandoff {
+        first_tokens: Vec<i32>,
+        cache_usage: Option<wire::CacheUsage>,
+    },
+    DecodeFinish {
+        chunks: Vec<Vec<i32>>,
+    },
+    HoldUntilCancelled {
+        first_tokens: Vec<i32>,
+    },
+    FailUnavailable,
 }
 
 struct RealGrpcMockInfer {
@@ -65,6 +77,9 @@ impl RequestService for RealGrpcMockInfer {
             Some(wire::request_command::Command::Submit(s)) => s,
             _ => return Err(Status::invalid_argument("first frame must be submit")),
         };
+        if matches!(self.behavior, MockBackendBehavior::FailUnavailable) {
+            return Err(Status::unavailable("mock backend overloaded"));
+        }
         self.received_submits.lock().unwrap().push(submit.clone());
 
         let req_id = submit.request_id.clone();
@@ -75,7 +90,10 @@ impl RequestService for RealGrpcMockInfer {
 
         tokio::spawn(async move {
             match behavior {
-                MockBackendBehavior::PrefillHandoff { first_tokens } => {
+                MockBackendBehavior::PrefillHandoff {
+                    first_tokens,
+                    cache_usage,
+                } => {
                     let _ = tx
                         .send(Ok(wire::RequestEvent {
                             request_id: req_id,
@@ -86,6 +104,7 @@ impl RequestService for RealGrpcMockInfer {
                                     export_id: "exp-e2e-1".into(),
                                 },
                             )),
+                            cache_usage,
                         }))
                         .await;
                 }
@@ -104,6 +123,7 @@ impl RequestService for RealGrpcMockInfer {
                                 request_id: req_id.clone(),
                                 new_token_ids: toks,
                                 completion,
+                                cache_usage: None,
                             }))
                             .await;
                     }
@@ -114,6 +134,7 @@ impl RequestService for RealGrpcMockInfer {
                             request_id: req_id.clone(),
                             new_token_ids: first_tokens,
                             completion: None,
+                            cache_usage: None,
                         }))
                         .await;
                     loop {
@@ -135,6 +156,7 @@ impl RequestService for RealGrpcMockInfer {
                         }
                     }
                 }
+                MockBackendBehavior::FailUnavailable => {}
             }
         });
 
@@ -235,6 +257,7 @@ impl ControlPlane for E2eControl {
         _variant: &ModelVariant,
         _session_id: Option<&str>,
         _prefix_tokens: &[TokenId],
+        _mm_spans: &[MultimodalSpanRef],
         _excluded: &[String],
     ) -> Result<SelectedInstance, GatewayError> {
         self.active_loads.fetch_add(1, Ordering::SeqCst);
@@ -284,8 +307,13 @@ impl ControlPlane for E2eControl {
 }
 
 fn load_test_assets() -> Arc<ModelAssets> {
-    let real_dir = Path::new("/root/learn/models/Kimi-K3.1-Pro");
-    if real_dir.is_dir() {
+    if let Some(real_dir) = [
+        Path::new("/mnt/beegfs/models/Kimi-K3.1-Pro"),
+        Path::new("/root/learn/models/Kimi-K3.1-Pro"),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir())
+    {
         let text = Arc::new(
             ModelTextAssets::from_dir(real_dir, &ModelLoadOverrides::default())
                 .expect("load real Kimi-K3.1-Pro"),
@@ -301,6 +329,7 @@ fn load_test_assets() -> Arc<ModelAssets> {
         eos_token_ids: vec![163586],
         max_context_tokens: 8192,
         thinking_enabled: true,
+        vision: None,
     });
     Arc::new(ModelAssets::new(text))
 }
@@ -332,6 +361,7 @@ async fn e2e_auth_probes_tokenize_and_pd_chat_stream_and_non_stream() {
 
     let (p_addr, _, _, _) = spawn_grpc_mock(MockBackendBehavior::PrefillHandoff {
         first_tokens: p_tokens,
+        cache_usage: None,
     })
     .await;
     let (d_addr, _, _, d_submits) = spawn_grpc_mock(MockBackendBehavior::DecodeFinish {
@@ -757,6 +787,7 @@ async fn e2e_tai_gateway_upstream_compat_sessions_content_parts_reasoning_thinki
         eos_token_ids: vec![163586],
         max_context_tokens: 4 * 1024 * 1024,
         thinking_enabled: true,
+        vision: None,
     });
     let assets = Arc::new(ModelAssets::new(text));
     let reply_tokens = assets
@@ -805,6 +836,7 @@ async fn e2e_tai_gateway_upstream_compat_sessions_content_parts_reasoning_thinki
             variant: &ModelVariant,
             session_id: Option<&str>,
             prefix_tokens: &[TokenId],
+            mm_spans: &[MultimodalSpanRef],
             excluded: &[String],
         ) -> Result<SelectedInstance, GatewayError> {
             self.seen_sessions
@@ -812,7 +844,14 @@ async fn e2e_tai_gateway_upstream_compat_sessions_content_parts_reasoning_thinki
                 .unwrap()
                 .push(session_id.map(String::from));
             self.inner
-                .select_prefill(logical_model, variant, session_id, prefix_tokens, excluded)
+                .select_prefill(
+                    logical_model,
+                    variant,
+                    session_id,
+                    prefix_tokens,
+                    mm_spans,
+                    excluded,
+                )
                 .await
         }
         async fn select_decode(
@@ -1027,6 +1066,345 @@ async fn e2e_tai_gateway_upstream_compat_sessions_content_parts_reasoning_thinki
     assert_eq!(
         big_resp.status(),
         StatusCode::OK,
-        "2.5 MiB long-context request must pass 32 MiB DefaultBodyLimit"
+        "2.5 MiB long-context request must pass 128 MiB DefaultBodyLimit"
     );
+}
+
+fn make_test_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([r, g, b, a]));
+    let mut cur = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut cur, image::ImageFormat::Png)
+        .unwrap();
+    cur.into_inner()
+}
+
+async fn spawn_mock_image_http(png: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let body = png.clone();
+            tokio::spawn(async move {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+    format!("http://{addr}/sample.png")
+}
+
+#[tokio::test]
+async fn e2e_production_launch_p0_and_p1_contracts() {
+    let text = Arc::new(ModelTextAssets {
+        model_type: "kimi_k31".into(),
+        tokenizer_kind: TokenizerKind::Tiktoken,
+        tokenizer: Arc::new(ByteMockTokenizer::new()),
+        template: Arc::new(KimiK3Template),
+        parser_kind: ParserKind::KimiK3,
+        eos_token_ids: vec![163586],
+        max_context_tokens: 4096,
+        thinking_enabled: true,
+        vision: Some(VisionConfig::default()),
+    });
+    let assets = Arc::new(ModelAssets::new(text));
+
+    let p_tokens = assets
+        .text
+        .tokenizer
+        .encode("思考<|close|>think<|sep|>", false)
+        .unwrap();
+    let d_chunk1 = assets
+        .text
+        .tokenizer
+        .encode("<|open|>response<|sep|>{\"ok\":", false)
+        .unwrap();
+    let d_chunk2 = assets
+        .text
+        .tokenizer
+        .encode("true}<|close|>response<|sep|><|close|>message<|sep|>", false)
+        .unwrap();
+
+    let (p_addr, _, _, p_submits) = spawn_grpc_mock(MockBackendBehavior::PrefillHandoff {
+        first_tokens: p_tokens,
+        cache_usage: Some(wire::CacheUsage {
+            cached_tokens: 256,
+            cache_write_tokens: 128,
+            cache_ttl_tier: wire::CacheTtlTier::CacheTtl1h as i32,
+        }),
+    })
+    .await;
+    let (d_addr, _, _, d_submits) = spawn_grpc_mock(MockBackendBehavior::DecodeFinish {
+        chunks: vec![d_chunk1, d_chunk2],
+    })
+    .await;
+
+    let gw_state = Arc::new(GatewayState::new("gw-e2e", StateConfig::default()));
+    let control = Arc::new(E2eControl {
+        mode: DeploymentMode::Disaggregated,
+        prefill_addr: p_addr,
+        decode_addr: d_addr,
+        assets: assets.clone(),
+        ready: Arc::new(AtomicBool::new(true)),
+        active_permits: Arc::new(AtomicUsize::new(0)),
+        active_loads: Arc::new(AtomicUsize::new(0)),
+    });
+    let client = Arc::new(GrpcInferClient::new(TransportConfig::default()));
+    let runner = Arc::new(TextRunner::new(TextRunnerConfig::default()).unwrap());
+    let orch = Arc::new(
+        PipelineOrchestrator::new(control, client.clone(), runner.clone(), PipelineConfig::default())
+            .with_telemetry(gw_state.telemetry.clone()),
+    );
+    let app = build_router(Arc::new(IngressState {
+        orchestrator: orch,
+        auth: Arc::new(ApiKeyAuth::disabled()),
+        config: IngressConfig::default(),
+    }));
+
+    // 1. P0-1 invalid cache TTL fails fast with HTTP 400.
+    let bad_ttl = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "prompt_cache_options": {"ttl": "30m"},
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ttl.status(), StatusCode::BAD_REQUEST);
+
+    // 2. P0-2 strict max_model_len & explicit max_tokens rejection (400).
+    let over_ctx = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "max_tokens": 5000,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(over_ctx.status(), StatusCode::BAD_REQUEST);
+
+    // 3. P0-1 + P0-2 + P1-1 combined Disaggregated P->D streaming SSE request:
+    //    - 1h TTL + inline base64 PNG + remote HTTP URL PNG
+    //    - extended SamplingParams + response_format(json_schema) + tool_choice(function)
+    let inline_png = make_test_png(40, 30, 10, 200, 30, 128);
+    let remote_png = make_test_png(56, 28, 220, 40, 80, 255);
+    let remote_url = spawn_mock_image_http(remote_png).await;
+    let inline_data_uri = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&inline_png));
+
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                        "prompt_cache_options": {"ttl": "1h"},
+                        "max_tokens": 64,
+                        "presence_penalty": 0.5,
+                        "frequency_penalty": -0.25,
+                        "repetition_penalty": 1.1,
+                        "min_tokens": 2,
+                        "logprobs": true,
+                        "top_logprobs": 5,
+                        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+                        "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "answer",
+                                "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                            }
+                        },
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": "check:"},
+                                {"type": "image_url", "image_url": {"url": inline_data_uri}},
+                                {"type": "image_url", "image_url": {"url": remote_url}}
+                            ]
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    // CRITICAL P0-1 check: SSE 200 headers ALREADY carry Msh-Usage-Cache-Write-Tokens-1h!
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("Msh-Usage-Cache-Write-Tokens-1h")
+            .and_then(|v| v.to_str().ok()),
+        Some("128")
+    );
+    let sse_body = String::from_utf8(
+        sse_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let sse_frames: Vec<&str> = sse_body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    let usage_chunk: Value = serde_json::from_str(sse_frames[sse_frames.len() - 2]).unwrap();
+    assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 256);
+    assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cache_write_tokens"], 128);
+
+    // Inspect Prefill & Decode gRPC SubmitRequests for P0-1, P0-2, P1-1 wire parity!
+    {
+        let ps = p_submits.lock().unwrap();
+        let ds = d_submits.lock().unwrap();
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ds.len(), 1);
+        assert_eq!(ps[0].cache_ttl_tier, wire::CacheTtlTier::CacheTtl1h as i32);
+        assert_eq!(ps[0].multimodal_items.len(), 2);
+        assert_eq!(ds[0].multimodal_items.len(), 2);
+        for i in 0..2 {
+            assert_eq!(ps[0].multimodal_items[i].mm_hash.len(), 32);
+            assert!(!ps[0].multimodal_items[i].payload.is_empty());
+            assert_eq!(ps[0].multimodal_items[i].mm_hash, ds[0].multimodal_items[i].mm_hash);
+            assert_eq!(ps[0].multimodal_items[i].offset, ds[0].multimodal_items[i].offset);
+            assert_eq!(ps[0].multimodal_items[i].length, ds[0].multimodal_items[i].length);
+            assert!(
+                ds[0].multimodal_items[i].payload.is_empty(),
+                "Decode handoff must strip vision payload"
+            );
+            let off = ps[0].multimodal_items[i].offset as usize;
+            let len = ps[0].multimodal_items[i].length as usize;
+            assert!(ps[0].prompt_token_ids[off..off + len]
+                .iter()
+                .all(|&t| t == 163_605));
+        }
+        let sp = ps[0].sampling.as_ref().expect("sampling params forwarded");
+        assert_eq!(sp.presence_penalty, Some(0.5));
+        assert_eq!(sp.frequency_penalty, Some(-0.25));
+        assert_eq!(sp.repetition_penalty, Some(1.1));
+        assert_eq!(sp.min_tokens, Some(2));
+        assert_eq!(sp.logprobs, Some(true));
+        assert_eq!(sp.top_logprobs, Some(5));
+        let rf = sp.response_format.as_ref().expect("response_format forwarded");
+        assert_eq!(rf.r#type, wire::response_format::Type::JsonSchema as i32);
+        assert_eq!(rf.schema_name, "answer");
+        let tc = sp.tool_choice.as_ref().expect("tool_choice forwarded");
+        assert_eq!(tc.mode, wire::tool_choice::Mode::Function as i32);
+        assert_eq!(tc.function_name, "lookup");
+    }
+
+    // 4. Non-streaming P->D request also sets HTTP header & usage.prompt_tokens_details.
+    let non_stream = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "stream": false,
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                        "messages": [{"role": "user", "content": "ping"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(non_stream.status(), StatusCode::OK);
+    assert_eq!(
+        non_stream
+            .headers()
+            .get("Msh-Usage-Cache-Write-Tokens-1h")
+            .and_then(|v| v.to_str().ok()),
+        Some("128")
+    );
+    let ns_json: Value =
+        serde_json::from_slice(&non_stream.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(ns_json["usage"]["prompt_tokens_details"]["cached_tokens"], 256);
+    assert_eq!(ns_json["usage"]["prompt_tokens_details"]["cache_write_tokens"], 128);
+
+    // 5. Streaming pre-first-token backend failure returns real HTTP 502 (NOT 200 SSE)!
+    let (fail_addr, _, _, _) = spawn_grpc_mock(MockBackendBehavior::FailUnavailable).await;
+    let fail_ctrl = Arc::new(E2eControl {
+        mode: DeploymentMode::Hybrid,
+        prefill_addr: fail_addr.clone(),
+        decode_addr: fail_addr,
+        assets,
+        ready: Arc::new(AtomicBool::new(true)),
+        active_permits: Arc::new(AtomicUsize::new(0)),
+        active_loads: Arc::new(AtomicUsize::new(0)),
+    });
+    let fail_orch = Arc::new(
+        PipelineOrchestrator::new(fail_ctrl, client, runner, PipelineConfig::default())
+            .with_telemetry(gw_state.telemetry.clone()),
+    );
+    let fail_app = build_router(Arc::new(IngressState {
+        orchestrator: fail_orch,
+        auth: Arc::new(ApiKeyAuth::disabled()),
+        config: IngressConfig::default(),
+    }));
+    let fail_resp = fail_app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_resp.status(), StatusCode::BAD_GATEWAY);
+
+    // 6. P1-2 Prometheus `/metrics` exposition exposes TTFT, TPOT, P/D handoff, cache hit ratio,
+    //    cache write tokens by TTL tier, retries, and error code distribution per (model, version).
+    let prom = render_prometheus(&gw_state);
+    assert!(prom.contains("laoyao_gateway_ttft_seconds_bucket{model=\"kimi-k3.1-pro\",version=\"v1\""));
+    assert!(prom.contains("laoyao_gateway_tpot_seconds_bucket{model=\"kimi-k3.1-pro\",version=\"v1\""));
+    assert!(prom.contains("laoyao_gateway_pd_handoff_duration_seconds_bucket{model=\"kimi-k3.1-pro\",version=\"v1\""));
+    assert!(prom.contains("laoyao_gateway_cache_hit_ratio{model=\"kimi-k3.1-pro\",version=\"v1\"}"));
+    assert!(prom.contains("laoyao_gateway_cache_write_tokens_total{model=\"kimi-k3.1-pro\",version=\"v1\",ttl_tier=\"1h\"} 256"));
+    assert!(prom.contains("laoyao_gateway_pre_first_token_retries_total{model=\"kimi-k3.1-pro\",version=\"v1\"}"));
+    assert!(prom.contains("laoyao_gateway_requests_total{model=\"kimi-k3.1-pro\",version=\"v1\",status_code=\"200\",error_type=\"none\"} 2"));
+    assert!(prom.contains("status_code=\"400\",error_type=\"invalid_request_error\""));
+    assert!(prom.contains("status_code=\"502\",error_type=\"upstream_error\""));
 }

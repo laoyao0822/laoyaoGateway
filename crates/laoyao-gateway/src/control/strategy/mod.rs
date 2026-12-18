@@ -87,7 +87,7 @@ impl PrefillStrategy for CompositePrefillStrategy {
             env.state
                 .affinity
                 .prefixes
-                .checkpoints_for(ctx.variant, ctx.prefix_tokens)
+                .checkpoints_for_with_mm(ctx.variant, ctx.prefix_tokens, ctx.mm_spans)
         } else {
             Vec::new()
         };

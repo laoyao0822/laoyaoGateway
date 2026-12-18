@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::Deserialize;
 
+use crate::vision::VisionConfig;
 use crate::{ParserKind, TextError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +57,7 @@ pub struct ParsedModelConfig {
     pub thinking_enabled: bool,
     pub tiktoken_pat_str: Option<String>,
     pub tiktoken_reserved_special_tokens: usize,
+    pub vision: Option<VisionConfig>,
 }
 
 #[derive(Deserialize, Default)]
@@ -65,7 +67,36 @@ struct RawConfig {
     eos_token_id: Option<IntOrVec>,
     max_position_embeddings: Option<usize>,
     max_length: Option<usize>,
+    media_placeholder_token_id: Option<i32>,
+    vision_config: Option<RawVisionConfig>,
     text_config: Option<Box<RawConfig>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawVisionConfig {
+    patch_size: Option<u32>,
+    merge_kernel_size: Option<IntOrPair>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IntOrPair {
+    One(u32),
+    Pair(Vec<u32>),
+}
+
+impl IntOrPair {
+    fn first(&self) -> Option<u32> {
+        match self {
+            Self::One(v) => Some(*v),
+            Self::Pair(vs) => vs.first().copied(),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RawPreprocessorConfig {
+    media_proc_cfg: Option<VisionConfig>,
 }
 
 #[derive(Deserialize, Default)]
@@ -129,6 +160,8 @@ impl ParsedModelConfig {
         let cfg: RawConfig = read_json_or_default(&dir.join("config.json"))?;
         let gen_cfg: RawConfig = read_json_or_default(&dir.join("generation_config.json"))?;
         let tok_cfg: RawTokenizerConfig = read_json_or_default(&dir.join("tokenizer_config.json"))?;
+        let preproc_cfg: RawPreprocessorConfig =
+            read_json_or_default(&dir.join("preprocessor_config.json"))?;
         let text_cfg = cfg.text_config.as_deref();
 
         let model_type = cfg
@@ -233,6 +266,27 @@ impl ParsedModelConfig {
             ParserKind::Plain
         });
 
+        let vision = if preproc_cfg.media_proc_cfg.is_some()
+            || cfg.vision_config.is_some()
+            || cfg.media_placeholder_token_id.is_some()
+        {
+            let mut v = preproc_cfg.media_proc_cfg.unwrap_or_default();
+            if let Some(ref vc) = cfg.vision_config {
+                if let Some(ps) = vc.patch_size {
+                    v.patch_size = ps;
+                }
+                if let Some(mk) = vc.merge_kernel_size.as_ref().and_then(IntOrPair::first) {
+                    v.merge_kernel_size = mk;
+                }
+            }
+            if let Some(pid) = cfg.media_placeholder_token_id {
+                v.media_placeholder_token_id = pid;
+            }
+            Some(v)
+        } else {
+            None
+        };
+
         Ok(Self {
             model_type,
             tokenizer_kind,
@@ -248,6 +302,7 @@ impl ParsedModelConfig {
             thinking_enabled: overrides.thinking_enabled.unwrap_or(is_kimi_k3),
             tiktoken_pat_str: overrides.tiktoken_pat_str.clone(),
             tiktoken_reserved_special_tokens: overrides.tiktoken_reserved_special_tokens.unwrap_or(256),
+            vision,
         })
     }
 }

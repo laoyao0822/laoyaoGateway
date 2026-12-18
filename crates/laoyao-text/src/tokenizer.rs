@@ -22,26 +22,32 @@ pub const KIMI_TIKTOKEN_PAT_STR: &str = concat!(
     r"\s+",
 );
 
-/// Segment emitted by a chat template, explicitly separating structural control markers
-/// from user/tool text to prevent special-token prompt injection.
+/// Segment emitted by a chat template, explicitly separating structural control markers,
+/// user/tool text (immune to special-token injection), and multimodal pad spans.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EncodeSegment {
-    pub text: String,
-    pub allow_special: bool,
+pub enum EncodeSegment {
+    Text(String),
+    Control(String),
+    MediaSpan { image_index: usize },
 }
 
 impl EncodeSegment {
     pub fn control(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            allow_special: true,
-        }
+        Self::Control(text.into())
     }
 
     pub fn text(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            allow_special: false,
+        Self::Text(text.into())
+    }
+
+    pub fn media_span(image_index: usize) -> Self {
+        Self::MediaSpan { image_index }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) | Self::Control(s) => Some(s.as_str()),
+            Self::MediaSpan { .. } => None,
         }
     }
 }
@@ -50,13 +56,46 @@ pub trait TokenizerBackend: Send + Sync {
     fn encode(&self, text: &str, allow_special: bool) -> Result<Vec<i32>, TextError>;
 
     fn encode_segments(&self, segments: &[EncodeSegment]) -> Result<Vec<i32>, TextError> {
+        let (ids, _) = self.encode_segments_with_media(segments, &[], 0)?;
+        Ok(ids)
+    }
+
+    /// Encode segments while expanding `EncodeSegment::MediaSpan { image_index }` into
+    /// `media_pad_counts[image_index]` copies of `media_placeholder_token_id`, returning
+    /// `(token_ids, spans)` where each span is `(image_index, offset, length)`.
+    fn encode_segments_with_media(
+        &self,
+        segments: &[EncodeSegment],
+        media_pad_counts: &[usize],
+        media_placeholder_token_id: i32,
+    ) -> Result<(Vec<i32>, Vec<(usize, usize, usize)>), TextError> {
         let mut out = Vec::new();
+        let mut spans = Vec::with_capacity(media_pad_counts.len());
         for seg in segments {
-            if !seg.text.is_empty() {
-                out.extend(self.encode(&seg.text, seg.allow_special)?);
+            match seg {
+                EncodeSegment::Text(s) if !s.is_empty() => out.extend(self.encode(s, false)?),
+                EncodeSegment::Control(s) if !s.is_empty() => out.extend(self.encode(s, true)?),
+                EncodeSegment::MediaSpan { image_index } => {
+                    let &count = media_pad_counts.get(*image_index).ok_or_else(|| {
+                        TextError::Template(format!(
+                            "media span references out-of-range image index {image_index}"
+                        ))
+                    })?;
+                    let offset = out.len();
+                    out.resize(offset + count, media_placeholder_token_id);
+                    spans.push((*image_index, offset, count));
+                }
+                _ => {}
             }
         }
-        Ok(out)
+        if spans.len() != media_pad_counts.len() {
+            return Err(TextError::Template(format!(
+                "rendered template consumed {} images, expected {}",
+                spans.len(),
+                media_pad_counts.len()
+            )));
+        }
+        Ok((out, spans))
     }
 
     fn decode(&self, token_ids: &[i32], skip_special_tokens: bool) -> Result<String, TextError>;

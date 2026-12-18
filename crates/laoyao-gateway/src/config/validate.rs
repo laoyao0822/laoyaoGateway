@@ -40,9 +40,14 @@ pub fn validate_config(cfg: &GatewayConfig) -> Result<(), ConfigError> {
     if cfg.execution.max_request_body_bytes == 0
         || cfg.execution.text_cpu_threads == 0
         || cfg.execution.text_max_queued_jobs == 0
+        || cfg.execution.max_images_per_request == 0
+        || cfg.execution.image_fetch_max_concurrency == 0
+        || cfg.execution.image_fetch_timeout_ms == 0
+        || cfg.execution.max_image_bytes == 0
+        || cfg.execution.max_total_image_bytes == 0
     {
         return Err(ConfigError::Validation(
-            "execution.max_request_body_bytes, text_cpu_threads, and text_max_queued_jobs must be > 0".into(),
+            "execution limits, concurrency, timeouts, and image caps must be > 0".into(),
         ));
     }
     if cfg.workers.poll_interval_ms == 0

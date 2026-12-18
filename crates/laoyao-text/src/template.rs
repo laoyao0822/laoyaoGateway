@@ -1,14 +1,67 @@
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::tokenizer::EncodeSegment;
 use crate::TextError;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateContentPart {
+    Text(String),
+    Image {
+        width: u32,
+        height: u32,
+        image_index: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateContent {
+    Text(String),
+    Parts(Vec<TemplateContentPart>),
+}
+
+impl TemplateContent {
+    pub fn as_text_lossy(&self) -> String {
+        match self {
+            Self::Text(s) => s.clone(),
+            Self::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    TemplateContentPart::Text(t) => Some(t.as_str()),
+                    TemplateContentPart::Image { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join(""),
+        }
+    }
+}
+
+impl From<String> for TemplateContent {
+    fn from(s: String) -> Self {
+        Self::Text(s)
+    }
+}
+
+impl From<&str> for TemplateContent {
+    fn from(s: &str) -> Self {
+        Self::Text(s.to_string())
+    }
+}
+
+impl Serialize for TemplateContent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(s) => serializer.serialize_str(s),
+            Self::Parts(_) => serializer.serialize_str(&self.as_text_lossy()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TemplateMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<TemplateContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -19,11 +72,28 @@ pub struct TemplateMessage {
     pub tool_calls: Option<Vec<Value>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TemplateToolChoice {
+    Auto,
+    None,
+    Required,
+    Function(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplateResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema(Value),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RenderOptions {
     pub tools: Vec<Value>,
     pub add_generation_prompt: bool,
     pub thinking: bool,
+    pub tool_choice: Option<TemplateToolChoice>,
+    pub response_format: Option<TemplateResponseFormat>,
 }
 
 pub trait ChatTemplateEngine: Send + Sync {
@@ -35,8 +105,8 @@ pub trait ChatTemplateEngine: Send + Sync {
 }
 
 /// Official Kimi K3 / K3.1 Pro XTML chat template renderer (aligned with `encoding_k3.py`).
-/// Emits `EncodeSegment` so structural control tokens are encoded as special IDs while
-/// user/tool text is encoded strictly as ordinary text (immune to special-token injection).
+/// Emits `EncodeSegment` so structural control tokens and media spans are encoded cleanly
+/// while user/tool text is encoded strictly as ordinary text (immune to special-token injection).
 #[derive(Debug, Default)]
 pub struct KimiK3Template;
 
@@ -45,6 +115,9 @@ impl KimiK3Template {
     const CLOSE: &'static str = "<|close|>";
     const SEP: &'static str = "<|sep|>";
     const END_OF_MSG: &'static str = "<|end_of_msg|>";
+    const MEDIA_BEGIN: &'static str = "<|media_begin|>";
+    const MEDIA_CONTENT: &'static str = "<|media_content|>";
+    const MEDIA_END: &'static str = "<|media_end|>";
 
     fn push_open(out: &mut Vec<EncodeSegment>, tag: &str, attrs: &[(&str, &str)]) {
         out.push(EncodeSegment::control(Self::OPEN));
@@ -68,10 +141,61 @@ impl KimiK3Template {
         }
     }
 
-    fn push_block(out: &mut Vec<EncodeSegment>, tag: &str, attrs: &[(&str, &str)], text: Option<&str>) {
+    fn push_content(out: &mut Vec<EncodeSegment>, content: Option<&TemplateContent>) {
+        let Some(content) = content else { return };
+        match content {
+            TemplateContent::Text(t) => Self::push_text(out, Some(t.as_str())),
+            TemplateContent::Parts(parts) => {
+                for part in parts {
+                    match part {
+                        TemplateContentPart::Text(t) => Self::push_text(out, Some(t.as_str())),
+                        TemplateContentPart::Image {
+                            width,
+                            height,
+                            image_index,
+                        } => {
+                            out.push(EncodeSegment::control(Self::MEDIA_BEGIN));
+                            out.push(EncodeSegment::text(format!("image {width}x{height}")));
+                            out.push(EncodeSegment::control(Self::MEDIA_CONTENT));
+                            out.push(EncodeSegment::media_span(*image_index));
+                            out.push(EncodeSegment::control(Self::MEDIA_END));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_text_block(
+        out: &mut Vec<EncodeSegment>,
+        tag: &str,
+        attrs: &[(&str, &str)],
+        text: Option<&str>,
+    ) {
         Self::push_open(out, tag, attrs);
         Self::push_text(out, text);
         Self::push_close(out, tag);
+    }
+
+    fn push_content_block(
+        out: &mut Vec<EncodeSegment>,
+        tag: &str,
+        attrs: &[(&str, &str)],
+        content: Option<&TemplateContent>,
+    ) {
+        Self::push_open(out, tag, attrs);
+        Self::push_content(out, content);
+        Self::push_close(out, tag);
+    }
+
+    fn push_internal_system_msg(out: &mut Vec<EncodeSegment>, msg_type: &str, body: &str) {
+        Self::push_text_block(
+            out,
+            "message",
+            &[("role", "system"), ("type", msg_type)],
+            Some(body.trim()),
+        );
+        out.push(EncodeSegment::control(Self::END_OF_MSG));
     }
 
     fn xtml_type_and_value(v: &Value) -> (&'static str, String) {
@@ -99,13 +223,7 @@ impl ChatTemplateEngine for KimiK3Template {
             let body = format!(
                 "# Tools\nHere are the available tools, described in JSONSchema.\n\n```json\n{json}\n```"
             );
-            Self::push_block(
-                &mut out,
-                "message",
-                &[("role", "system"), ("type", "tool-declare")],
-                Some(&body),
-            );
-            out.push(EncodeSegment::control(Self::END_OF_MSG));
+            Self::push_internal_system_msg(&mut out, "tool-declare", &body);
         }
 
         let mut last_tool_calls: Option<&[Value]> = None;
@@ -123,7 +241,7 @@ impl ChatTemplateEngine for KimiK3Template {
                     if let Some(name) = msg.name.as_deref() {
                         attrs.push(("name", name));
                     }
-                    Self::push_block(&mut out, "message", &attrs, msg.content.as_deref());
+                    Self::push_content_block(&mut out, "message", &attrs, msg.content.as_ref());
                     out.push(EncodeSegment::control(Self::END_OF_MSG));
                 }
                 "assistant" => {
@@ -139,9 +257,14 @@ impl ChatTemplateEngine for KimiK3Template {
                         .as_deref()
                         .is_some_and(|s| !s.is_empty());
                     if opts.thinking || has_reasoning {
-                        Self::push_block(&mut out, "think", &[], msg.reasoning_content.as_deref());
+                        Self::push_text_block(
+                            &mut out,
+                            "think",
+                            &[],
+                            msg.reasoning_content.as_deref(),
+                        );
                     }
-                    Self::push_block(&mut out, "response", &[], msg.content.as_deref());
+                    Self::push_content_block(&mut out, "response", &[], msg.content.as_ref());
 
                     if let Some(calls) = msg.tool_calls.as_deref().filter(|c| !c.is_empty()) {
                         Self::push_open(&mut out, "tools", &[]);
@@ -158,7 +281,7 @@ impl ChatTemplateEngine for KimiK3Template {
                                 if let Some(Value::Object(map)) = parsed {
                                     for (k, v) in map {
                                         let (ty, txt) = Self::xtml_type_and_value(&v);
-                                        Self::push_block(
+                                        Self::push_text_block(
                                             &mut out,
                                             "argument",
                                             &[("key", &k), ("type", ty)],
@@ -212,16 +335,69 @@ impl ChatTemplateEngine for KimiK3Template {
                             )
                         })?;
                     let idx_s = resolved_idx.to_string();
-                    Self::push_block(
+                    Self::push_content_block(
                         &mut out,
                         "message",
                         &[("role", "tool"), ("tool", tool_name), ("index", &idx_s)],
-                        msg.content.as_deref(),
+                        msg.content.as_ref(),
                     );
                     out.push(EncodeSegment::control(Self::END_OF_MSG));
                 }
                 other => return Err(TextError::Template(format!("unsupported role: {other}"))),
             }
+        }
+
+        // Exact Kimi K3 internal system instructions for `tool_choice` and `response_format`
+        // (matching `encoding_k3.py`), placed after messages so prefix KV cache stays intact.
+        match opts.tool_choice.as_ref() {
+            Some(TemplateToolChoice::Required) => {
+                Self::push_internal_system_msg(
+                    &mut out,
+                    "tool-choice",
+                    "The system is invoked with `tool_choice=required`.\n\
+                     You MUST call tools in the next message.",
+                );
+            }
+            Some(TemplateToolChoice::None) => {
+                Self::push_internal_system_msg(
+                    &mut out,
+                    "tool-choice",
+                    "The system is invoked with `tool_choice=none`.\n\
+                     You MUST NOT call any tools in the next message.",
+                );
+            }
+            Some(TemplateToolChoice::Function(name)) => {
+                let body = format!(
+                    "The system is invoked with `tool_choice={{\"type\":\"function\",\"function\":{{\"name\":\"{name}\"}}}}`.\n\
+                     You MUST call the tool `{name}` in the next message."
+                );
+                Self::push_internal_system_msg(&mut out, "tool-choice", &body);
+            }
+            Some(TemplateToolChoice::Auto) | None => {}
+        }
+
+        match opts.response_format.as_ref() {
+            Some(TemplateResponseFormat::JsonObject) => {
+                Self::push_internal_system_msg(
+                    &mut out,
+                    "response-format",
+                    "The system is invoked with `response_format=json_object`.\n\
+                     Your response must be raw JSON data without markdown code blocks (```json) or any additional formatting.",
+                );
+            }
+            Some(TemplateResponseFormat::JsonSchema(schema)) => {
+                let schema_json = serde_json::to_string(schema).map_err(|e| {
+                    TextError::Template(format!("failed to serialize response_format schema: {e}"))
+                })?;
+                let body = format!(
+                    "The system is invoked with `response_format=json_schema`.\n\
+                     Your response must be raw JSON data without markdown code blocks (```json) or any additional formatting.\n\
+                     The JSON data must match the following schema:\n\
+                     ```json\n{schema_json}\n```"
+                );
+                Self::push_internal_system_msg(&mut out, "response-format", &body);
+            }
+            Some(TemplateResponseFormat::Text) | None => {}
         }
 
         if opts.add_generation_prompt {
@@ -300,7 +476,7 @@ impl ChatTemplateEngine for PlainChatTemplate {
             s.push_str(&msg.role);
             s.push_str(": ");
             if let Some(ref c) = msg.content {
-                s.push_str(c);
+                s.push_str(&c.as_text_lossy());
             }
             s.push('\n');
         }

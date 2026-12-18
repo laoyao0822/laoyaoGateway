@@ -41,10 +41,11 @@ flowchart LR
 
 ### 入站归一化
 
-`Ingress` 校验请求参数（默认放开至 32 MiB `DefaultBodyLimit`，支持长上下文 JSON）：
+`Ingress` 校验请求参数（默认放开至 128 MiB `DefaultBodyLimit`，支持长上下文及单请求最多 600 张工具图片）：
 - **多头 Session ID 顺序兜底**：按 `session_headers` 配置顺序读取（默认 `x-session-id` → `session_id` → `x-conversation-id` → `conversation_id` → `x-claude-code-session-id`，天然兼容 `tai-gateway` 透传、Codex CLI 与 Claude Code），再依次兜底请求体 `session_id` → `prompt_cache_key` → 可选 `user`（`session_fallback_to_user` 可关）。
-- **消息与思考参数归一化**：支持 `messages[].content` 的纯字符串与 `[{"type":"text",...}]` 数组形式（未启用多模态时对 `image_url` fail-fast 拒收），完整保留历史 `assistant.reasoning_content`（保护 K3.1-Pro 思考链与多轮前缀缓存字节一致），`KimiK3Template` 归一化 `"developer"` → `"system"` 并优先按 `tool_call_id` 精确匹配工具名与调用下标；支持按 `thinking.type` > `chat_template_kwargs.enable_thinking` > `reasoning_effort` 动态切换模板与流式解析器的思考模式。
-- 提取可选显式版本头 `X-Model-Version`、采样参数、停止条件（`stop`、`max_tokens` / `max_completion_tokens`）和流式开关，组装为统一 `InferenceRequest`。
+- **Context Caching 双档 TTL 解析**：在 `/v1/chat/completions` 与 `/v1/completions` 兼容解析 `prompt_cache_options.ttl` 与 `cache_control.ttl`，规范化为 `"5m"`（默认）或 `"1h"`，非法值 fail-fast 返回 `400 InvalidRequest`，并透传至后端 `SubmitRequest.cache_ttl_tier`。
+- **多模态与消息/约束归一化**：支持 `messages[].content` 的纯字符串与 `[{"type":"text"|"image_url"|"input_image"|"image",...}]` 数组形式（兼容 base64 `data:` URI 与 `http(s)` URL，模型未配置视觉能力或非法格式直接 fail-fast `400`）；完整保留历史 `assistant.reasoning_content`；`KimiK3Template` 归一化 `"developer"` → `"system"`、按 `tool_call_id` 精确匹配工具结果、渲染 `tool_choice`（`auto`/`none`/`required`/`function`）与 `response_format`（`text`/`json_object`/`json_schema`）指令；支持按 `thinking.type` > `chat_template_kwargs.enable_thinking` > `reasoning_effort` 动态切换思考模式。
+- 提取可选显式版本头 `X-Model-Version`、全量采样参数（`temperature`、`top_p`、`top_k`、`seed`、`presence_penalty`、`frequency_penalty`、`repetition_penalty`、`min_tokens`、`logprobs`、`top_logprobs`、`response_format`、`tool_choice`）、停止条件（`stop`、`max_tokens` / `max_completion_tokens`）和流式开关，fail-fast 校验后组装为统一 `InferenceRequest`。
 
 ### 出站组装
 
@@ -54,8 +55,12 @@ flowchart LR
 | `ContentDelta(text)` | `delta.content` | 拼接至 `message.content` |
 | `ToolCallDelta(fragment)` | `delta.tool_calls` 增量片段 | 归并为完整 `message.tool_calls` |
 | `Finish(reason)` | 终态 chunk（含 `finish_reason`） | 填入 `finish_reason` 并返回完整 JSON |
-| `Usage(prompt, completion)` | 若 `stream_options.include_usage=true`，在终态 chunk 之后单发 `choices: []` 的独立 usage chunk，再发 `data: [DONE]` | 写入根级 `usage` 字段 |
+| `Usage(prompt, completion, details)` | 若 `stream_options.include_usage=true`，在终态 chunk 之后单发 `choices: []` 的独立 usage chunk（含 `prompt_tokens_details.{cached_tokens,cache_write_tokens}`），再发 `data: [DONE]` | 写入根级 `usage`（含 `prompt_tokens_details`），`prompt_tokens` 始终保持总输入 token 口径 |
 | `Error(err)`（首包后） | 标准无 `event:` 名的 `data: {"error":...}` 后接 `data: [DONE]` | 返回标准错误 JSON |
+
+HTTP 缓存写入响应头与首包延迟提交：
+- 无论是流式 SSE 还是非流式 JSON，在写回 `200 OK` 响应头时均按实际生效档位携带 `Msh-Usage-Cache-Write-Tokens-5m: <N>` 或 `Msh-Usage-Cache-Write-Tokens-1h: <N>`。
+- 流式 SSE 必须等待 `Pipeline` 收到首包 / Prefill 缓存用量（并度过首包前重试窗口）后才提交 HTTP `200 OK` 响应头；若首包前即失败，直接返回真实 `4xx`/`5xx` 状态码而非 `200` + SSE 错误帧。
 
 结束原因映射：`Eos` / `StopSequence` → `"stop"`，`Length` → `"length"`，含工具调用结束 → `"tool_calls"`；`Cancelled` / `Error` 按是否已发首包决定返回 HTTP 错误码或流内错误终止。
 

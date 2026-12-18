@@ -58,19 +58,113 @@ impl RemoteKvHint {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Dual-tier Context Caching TTL (`5m` default or `1h` extended), aligned with `tai-gateway`
+/// and `laoyaoInfer`'s `CacheTtlTier` wire enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CacheTtlTier {
+    #[default]
+    Unspecified,
+    Ttl5m,
+    Ttl1h,
+}
+
+impl CacheTtlTier {
+    pub fn parse_ttl(raw: &str) -> Result<Self, GatewayError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "5m" => Ok(Self::Ttl5m),
+            "1h" => Ok(Self::Ttl1h),
+            other => Err(GatewayError::InvalidRequest(format!(
+                "invalid cache ttl '{other}' (expected '5m' or '1h')"
+            ))),
+        }
+    }
+
+    pub fn resolve_effective(self, requested: Self) -> Self {
+        match self {
+            Self::Unspecified => match requested {
+                Self::Ttl1h => Self::Ttl1h,
+                _ => Self::Ttl5m,
+            },
+            concrete => concrete,
+        }
+    }
+
+    pub fn cache_write_header_name(self) -> &'static str {
+        match self {
+            Self::Ttl1h => "msh-usage-cache-write-tokens-1h",
+            Self::Ttl5m | Self::Unspecified => "msh-usage-cache-write-tokens-5m",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheUsage {
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_ttl_tier: CacheTtlTier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResponseHeaderMeta {
+    pub cache_ttl_tier: CacheTtlTier,
+    pub cache_write_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// Decoded image bytes from inline `data:<mime>;base64,...` URI.
+    InlineBytes(Vec<u8>),
+    /// Remote HTTP(S) image URL to be fetched with concurrency & size caps.
+    Url(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentPart {
+    Text(String),
+    Image(ImageSource),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+impl From<String> for MessageContent {
+    fn from(s: String) -> Self {
+        Self::Text(s)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(s: &str) -> Self {
+        Self::Text(s.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub role: String,
-    #[serde(default)]
-    pub content: Option<String>,
-    #[serde(default)]
+    pub content: Option<MessageContent>,
     pub reasoning_content: Option<String>,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub tool_call_id: Option<String>,
-    #[serde(default)]
     pub tool_calls: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema { name: String, schema: Value },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    Required,
+    Function { name: String },
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +174,8 @@ pub enum RequestInput {
         tools: Vec<Value>,
         add_generation_prompt: bool,
         thinking: Option<bool>,
+        tool_choice: Option<ToolChoice>,
+        response_format: Option<ResponseFormat>,
     },
     Prompt(String),
 }
@@ -87,17 +183,31 @@ pub enum RequestInput {
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
     pub max_new_tokens: u64,
+    pub explicit_max_tokens: bool,
     pub stop: Vec<String>,
     pub stop_token_ids: Vec<TokenId>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<i32>,
     pub seed: Option<i64>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    pub min_tokens: Option<u64>,
+    pub logprobs: Option<bool>,
+    pub top_logprobs: Option<u32>,
+    pub response_format: Option<ResponseFormat>,
+    pub tool_choice: Option<ToolChoice>,
 }
 
 impl SamplingParams {
-    /// Validate sampling parameters against `laoyaoInfer`'s `request_service.proto` constraints.
-    pub fn validate(&self) -> Result<(), GatewayError> {
+    /// Fail-fast validation against OpenAI and `laoyaoInfer`'s `request_service.proto` constraints.
+    pub fn validate(&self, tools: &[Value]) -> Result<(), GatewayError> {
+        if self.max_new_tokens == 0 {
+            return Err(GatewayError::InvalidRequest(
+                "max_tokens must be >= 1".into(),
+            ));
+        }
         if let Some(t) = self.temperature {
             if !t.is_finite() || t < 0.0 {
                 return Err(GatewayError::InvalidRequest(
@@ -117,6 +227,68 @@ impl SamplingParams {
                 return Err(GatewayError::InvalidRequest("top_k must be >= 0".into()));
             }
         }
+        if let Some(pp) = self.presence_penalty {
+            if !pp.is_finite() || !(-2.0..=2.0).contains(&pp) {
+                return Err(GatewayError::InvalidRequest(
+                    "presence_penalty must be a finite number in [-2.0, 2.0]".into(),
+                ));
+            }
+        }
+        if let Some(fp) = self.frequency_penalty {
+            if !fp.is_finite() || !(-2.0..=2.0).contains(&fp) {
+                return Err(GatewayError::InvalidRequest(
+                    "frequency_penalty must be a finite number in [-2.0, 2.0]".into(),
+                ));
+            }
+        }
+        if let Some(rp) = self.repetition_penalty {
+            if !rp.is_finite() || rp <= 0.0 {
+                return Err(GatewayError::InvalidRequest(
+                    "repetition_penalty must be a finite number > 0".into(),
+                ));
+            }
+        }
+        if let Some(min_t) = self.min_tokens {
+            if min_t > self.max_new_tokens {
+                return Err(GatewayError::InvalidRequest(format!(
+                    "min_tokens ({min_t}) must be <= max_tokens ({})",
+                    self.max_new_tokens
+                )));
+            }
+        }
+        if let Some(top_lp) = self.top_logprobs {
+            if top_lp > 20 {
+                return Err(GatewayError::InvalidRequest(
+                    "top_logprobs must be in [0, 20]".into(),
+                ));
+            }
+            if self.logprobs == Some(false) {
+                return Err(GatewayError::InvalidRequest(
+                    "top_logprobs requires logprobs=true".into(),
+                ));
+            }
+        }
+        if let Some(ToolChoice::Function { ref name }) = self.tool_choice {
+            if name.trim().is_empty() {
+                return Err(GatewayError::InvalidRequest(
+                    "tool_choice.function.name must be non-empty".into(),
+                ));
+            }
+            if !tools.is_empty() {
+                let exists = tools.iter().any(|t| {
+                    t.get("function")
+                        .unwrap_or(t)
+                        .get("name")
+                        .and_then(Value::as_str)
+                        == Some(name.as_str())
+                });
+                if !exists {
+                    return Err(GatewayError::InvalidRequest(format!(
+                        "tool_choice function '{name}' is not declared in tools"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -125,12 +297,21 @@ impl Default for SamplingParams {
     fn default() -> Self {
         Self {
             max_new_tokens: 1024,
+            explicit_max_tokens: false,
             stop: Vec::new(),
             stop_token_ids: Vec::new(),
             temperature: None,
             top_p: None,
             top_k: None,
             seed: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            repetition_penalty: None,
+            min_tokens: None,
+            logprobs: None,
+            top_logprobs: None,
+            response_format: None,
+            tool_choice: None,
         }
     }
 }
@@ -140,6 +321,7 @@ pub struct InferenceRequest {
     pub logical_model: String,
     pub explicit_version: Option<String>,
     pub session_id: Option<String>,
+    pub cache_ttl_tier: CacheTtlTier,
     pub input: RequestInput,
     pub sampling: SamplingParams,
     pub stream: bool,
@@ -189,19 +371,39 @@ pub struct ToolCallDelta {
     pub arguments_delta: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PromptTokensDetails {
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    pub prompt_tokens_details: PromptTokensDetails,
 }
 
 impl Usage {
     pub fn new(prompt_tokens: usize, completion_tokens: usize) -> Self {
+        Self::with_cache(prompt_tokens, completion_tokens, 0, 0)
+    }
+
+    pub fn with_cache(
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        cached_tokens: u64,
+        cache_write_tokens: u64,
+    ) -> Self {
         Self {
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
+            prompt_tokens_details: PromptTokensDetails {
+                cached_tokens,
+                cache_write_tokens,
+            },
         }
     }
 }
@@ -211,7 +413,10 @@ pub enum StreamEvent {
     ReasoningDelta(String),
     ContentDelta(String),
     ToolCallDelta(ToolCallDelta),
-    Usage(Usage),
+    Usage {
+        usage: Usage,
+        header_meta: ResponseHeaderMeta,
+    },
     Finish(FinishReason),
     Error(GatewayError),
 }

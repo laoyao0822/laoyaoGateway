@@ -3,6 +3,7 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use axum::http::header::{HeaderName, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -11,13 +12,22 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::execution::pipeline::StartedInference;
-use crate::protocol::internal::{FinishReason, GatewayError, StreamEvent, Usage};
+use crate::protocol::internal::{
+    FinishReason, GatewayError, ResponseHeaderMeta, StreamEvent, Usage,
+};
 use crate::protocol::openai::{
     ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk, ChatCompletionChoice,
     ChatCompletionResponse, ChatResponseMessage, CompletionChoice, CompletionResponse,
     OpenAiErrorResponse, OpenAiFunctionCall, OpenAiFunctionCallDelta, OpenAiToolCall,
     OpenAiToolCallDelta,
 };
+
+pub fn apply_cache_headers(resp: &mut Response, meta: ResponseHeaderMeta) {
+    let header_name = HeaderName::from_static(meta.cache_ttl_tier.cache_write_header_name());
+    if let Ok(val) = HeaderValue::from_str(&meta.cache_write_tokens.to_string()) {
+        resp.headers_mut().insert(header_name, val);
+    }
+}
 
 /// Triggers `CancellationToken` immediately if the HTTP stream or response future
 /// is dropped early due to client TCP disconnect.
@@ -130,11 +140,13 @@ impl Stream for OpenAiSseStream {
             match this.rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return this.emit_done(),
-                Poll::Ready(Some(StreamEvent::Usage(u))) => this.pending_usage = Some(u),
+                Poll::Ready(Some(StreamEvent::Usage { usage, .. })) => {
+                    this.pending_usage = Some(usage);
+                }
                 Poll::Ready(Some(StreamEvent::Error(err))) => {
-                    // Standard OpenAI SSE terminal error chunk followed by `[DONE]`.
                     this.pending_tail = PendingTail::Done;
-                    let body = serde_json::to_string(&OpenAiErrorResponse::from(&err)).unwrap_or_default();
+                    let body =
+                        serde_json::to_string(&OpenAiErrorResponse::from(&err)).unwrap_or_default();
                     return Poll::Ready(Some(Ok(Event::default().data(body))));
                 }
                 Poll::Ready(Some(StreamEvent::Finish(reason))) => {
@@ -157,7 +169,11 @@ impl Stream for OpenAiSseStream {
                             None,
                         ),
                     };
-                    this.pending_tail = match this.include_usage.then(|| this.pending_usage.take()).flatten() {
+                    this.pending_tail = match this
+                        .include_usage
+                        .then(|| this.pending_usage.take())
+                        .flatten()
+                    {
                         Some(u) => PendingTail::Usage(u),
                         None => PendingTail::Done,
                     };
@@ -170,8 +186,16 @@ impl Stream for OpenAiSseStream {
                             "assistant".to_string()
                         });
                         let delta = match ev {
-                            StreamEvent::ReasoningDelta(r) => ChatChunkDelta { role, reasoning_content: Some(r), ..Default::default() },
-                            StreamEvent::ContentDelta(c) => ChatChunkDelta { role, content: Some(c), ..Default::default() },
+                            StreamEvent::ReasoningDelta(r) => ChatChunkDelta {
+                                role,
+                                reasoning_content: Some(r),
+                                ..Default::default()
+                            },
+                            StreamEvent::ContentDelta(c) => ChatChunkDelta {
+                                role,
+                                content: Some(c),
+                                ..Default::default()
+                            },
                             StreamEvent::ToolCallDelta(tc) => ChatChunkDelta {
                                 role,
                                 tool_calls: Some(vec![OpenAiToolCallDelta {
@@ -188,7 +212,11 @@ impl Stream for OpenAiSseStream {
                             _ => continue,
                         };
                         let data = this.chat_chunk(
-                            vec![ChatChunkChoice { index: 0, delta, finish_reason: None }],
+                            vec![ChatChunkChoice {
+                                index: 0,
+                                delta,
+                                finish_reason: None,
+                            }],
                             None,
                         );
                         return Poll::Ready(Some(Ok(Event::default().data(data))));
@@ -196,7 +224,11 @@ impl Stream for OpenAiSseStream {
                     SseFormat::Completion => match ev {
                         StreamEvent::ContentDelta(text) | StreamEvent::ReasoningDelta(text) => {
                             let data = this.completion_chunk(
-                                vec![CompletionChoice { index: 0, text, finish_reason: None }],
+                                vec![CompletionChoice {
+                                    index: 0,
+                                    text,
+                                    finish_reason: None,
+                                }],
                                 None,
                             );
                             return Poll::Ready(Some(Ok(Event::default().data(data))));
@@ -213,31 +245,40 @@ pub fn sse_response(
     started: StartedInference,
     is_chat: bool,
     include_usage: bool,
-    cancel_token: CancellationToken,
+    guard: DisconnectCancelGuard,
 ) -> Response {
+    let header_meta = started.header_meta;
     let stream = OpenAiSseStream {
         id: started.request_id,
         model: started.model,
         created: started.created,
         include_usage,
         rx: started.events,
-        format: if is_chat { SseFormat::Chat { sent_role: false } } else { SseFormat::Completion },
+        format: if is_chat {
+            SseFormat::Chat { sent_role: false }
+        } else {
+            SseFormat::Completion
+        },
         pending_usage: None,
         pending_tail: PendingTail::None,
         finished: false,
-        guard: DisconnectCancelGuard::new(cancel_token),
+        guard,
     };
-    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    let mut resp = Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    apply_cache_headers(&mut resp, header_meta);
+    resp
 }
 
 pub async fn collect_chat_response(
     mut started: StartedInference,
-    cancel_token: CancellationToken,
-) -> Result<ChatCompletionResponse, GatewayError> {
-    let mut guard = DisconnectCancelGuard::new(cancel_token);
+    mut guard: DisconnectCancelGuard,
+) -> Result<(ChatCompletionResponse, ResponseHeaderMeta), GatewayError> {
     let (mut reasoning, mut content) = (String::new(), String::new());
     let mut tool_map: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let (mut usage, mut finish_reason) = (Usage::new(0, 0), FinishReason::Eos);
+    let mut header_meta = started.header_meta;
 
     while let Some(ev) = started.events.recv().await {
         match ev {
@@ -255,7 +296,13 @@ pub async fn collect_chat_response(
                 }
                 entry.2.push_str(&tc.arguments_delta);
             }
-            StreamEvent::Usage(u) => usage = u,
+            StreamEvent::Usage {
+                usage: u,
+                header_meta: hm,
+            } => {
+                usage = u;
+                header_meta = hm;
+            }
             StreamEvent::Finish(r) => finish_reason = r,
             StreamEvent::Error(err) => {
                 guard.disarm();
@@ -276,38 +323,47 @@ pub async fn collect_chat_response(
             .collect()
     });
 
-    Ok(ChatCompletionResponse {
-        id: started.request_id,
-        object: "chat.completion".into(),
-        created: started.created,
-        model: started.model,
-        choices: vec![ChatCompletionChoice {
-            index: 0,
-            message: ChatResponseMessage {
-                role: "assistant".into(),
-                content: (!(content.is_empty() && tool_calls.is_some())).then_some(content),
-                reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
-                tool_calls,
-            },
-            finish_reason: Some(finish_reason.as_openai_str().to_string()),
-        }],
-        usage,
-    })
+    Ok((
+        ChatCompletionResponse {
+            id: started.request_id,
+            object: "chat.completion".into(),
+            created: started.created,
+            model: started.model,
+            choices: vec![ChatCompletionChoice {
+                index: 0,
+                message: ChatResponseMessage {
+                    role: "assistant".into(),
+                    content: (!(content.is_empty() && tool_calls.is_some())).then_some(content),
+                    reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                    tool_calls,
+                },
+                finish_reason: Some(finish_reason.as_openai_str().to_string()),
+            }],
+            usage,
+        },
+        header_meta,
+    ))
 }
 
 pub async fn collect_completion_response(
     mut started: StartedInference,
-    cancel_token: CancellationToken,
-) -> Result<CompletionResponse, GatewayError> {
-    let mut guard = DisconnectCancelGuard::new(cancel_token);
+    mut guard: DisconnectCancelGuard,
+) -> Result<(CompletionResponse, ResponseHeaderMeta), GatewayError> {
     let mut text = String::new();
     let (mut usage, mut finish_reason) = (Usage::new(0, 0), FinishReason::Eos);
+    let mut header_meta = started.header_meta;
 
     while let Some(ev) = started.events.recv().await {
         match ev {
             StreamEvent::ContentDelta(c) | StreamEvent::ReasoningDelta(c) => text.push_str(&c),
             StreamEvent::ToolCallDelta(_) => {}
-            StreamEvent::Usage(u) => usage = u,
+            StreamEvent::Usage {
+                usage: u,
+                header_meta: hm,
+            } => {
+                usage = u;
+                header_meta = hm;
+            }
             StreamEvent::Finish(r) => finish_reason = r,
             StreamEvent::Error(err) => {
                 guard.disarm();
@@ -317,18 +373,21 @@ pub async fn collect_completion_response(
     }
 
     guard.disarm();
-    Ok(CompletionResponse {
-        id: started.request_id,
-        object: "text_completion".into(),
-        created: started.created,
-        model: started.model,
-        choices: vec![CompletionChoice {
-            index: 0,
-            text,
-            finish_reason: Some(finish_reason.as_openai_str().to_string()),
-        }],
-        usage: Some(usage),
-    })
+    Ok((
+        CompletionResponse {
+            id: started.request_id,
+            object: "text_completion".into(),
+            created: started.created,
+            model: started.model,
+            choices: vec![CompletionChoice {
+                index: 0,
+                text,
+                finish_reason: Some(finish_reason.as_openai_str().to_string()),
+            }],
+            usage: Some(usage),
+        },
+        header_meta,
+    ))
 }
 
 pub fn error_into_response(err: GatewayError) -> Response {

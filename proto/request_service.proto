@@ -12,6 +12,21 @@ enum Stage {
   STAGE_DECODE = 1;
 }
 
+enum CacheTtlTier {
+  CACHE_TTL_UNSPECIFIED = 0;
+  CACHE_TTL_5M = 1;
+  CACHE_TTL_1H = 2;
+}
+
+message CacheUsage {
+  // 逻辑有效命中 token 数（软过期物理复用时不计入此项，按未命中计费口径）。
+  uint64 cached_tokens = 1;
+  // 实际写入/刷新且 64-token 块对齐的缓存写入 token 数（3FS 熔断时为 0）。
+  uint64 cache_write_tokens = 2;
+  // 实际生效档位（5m / 1h）。
+  CacheTtlTier cache_ttl_tier = 3;
+}
+
 message RemoteKVHint {
   enum Mode {
     MODE_PREFIX_PULL = 0;
@@ -20,6 +35,28 @@ message RemoteKVHint {
   string source_address = 1;
   string export_id = 2;
   Mode mode = 3;
+}
+
+message ResponseFormat {
+  enum Type {
+    TYPE_TEXT = 0;
+    TYPE_JSON_OBJECT = 1;
+    TYPE_JSON_SCHEMA = 2;
+  }
+  Type type = 1;
+  string schema_name = 2;
+  string json_schema = 3;
+}
+
+message ToolChoice {
+  enum Mode {
+    MODE_AUTO = 0;
+    MODE_NONE = 1;
+    MODE_REQUIRED = 2;
+    MODE_FUNCTION = 3;
+  }
+  Mode mode = 1;
+  string function_name = 2;
 }
 
 message SamplingParams {
@@ -31,6 +68,22 @@ message SamplingParams {
   optional int32 top_k = 3;
   // 可选确定性随机种子；未设置时由 Worker 在请求入场时生成 64 位随机种子。
   optional int64 seed = 4;
+  // [-2.0, 2.0]
+  optional float presence_penalty = 5;
+  // [-2.0, 2.0]
+  optional float frequency_penalty = 6;
+  // > 0.0
+  optional float repetition_penalty = 7;
+  // >= 0 且 <= max_new_tokens
+  optional uint64 min_tokens = 8;
+  // 是否返回 logprobs
+  optional bool logprobs = 9;
+  // 返回 top-N 候选 logprobs（0..=20）
+  optional uint32 top_logprobs = 10;
+  // 结构化输出约束（text / json_object / json_schema）
+  ResponseFormat response_format = 11;
+  // 工具调用约束（auto / none / required / function）
+  ToolChoice tool_choice = 12;
 }
 
 message MultimodalItem {
@@ -49,6 +102,7 @@ message SubmitRequest {
   RemoteKVHint remote_kv = 6;
   SamplingParams sampling = 7;
   repeated MultimodalItem multimodal_items = 8;
+  CacheTtlTier cache_ttl_tier = 9;
 }
 
 message CancelRequest {
@@ -83,4 +137,6 @@ message RequestEvent {
     // Prefill 交接成功，本实例的流结束，Gateway 继续维护客户端请求。
     HandoffComplete handoff_complete = 4;
   }
+  // 缓存命中与写入用量（可在 Prefill 首包、HandoffComplete 或 Hybrid Finish 事件上报）。
+  CacheUsage cache_usage = 5;
 }

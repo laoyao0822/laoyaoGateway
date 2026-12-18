@@ -6,7 +6,9 @@ use laoyao_proto::infer::v1 as wire;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::protocol::internal::{RemoteKvHint, SamplingParams, TokenId};
+use crate::protocol::internal::{
+    CacheTtlTier, CacheUsage, RemoteKvHint, ResponseFormat, SamplingParams, TokenId, ToolChoice,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InferStage {
@@ -29,17 +31,60 @@ pub struct InferSampling {
     pub top_p: Option<f32>,
     pub top_k: Option<i32>,
     pub seed: Option<i64>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    pub min_tokens: Option<u64>,
+    pub logprobs: Option<bool>,
+    pub top_logprobs: Option<u32>,
+    pub response_format: Option<ResponseFormat>,
+    pub tool_choice: Option<ToolChoice>,
 }
 
 impl InferSampling {
     pub fn from_params(p: &SamplingParams) -> Option<Self> {
-        (p.temperature.is_some() || p.top_p.is_some() || p.top_k.is_some() || p.seed.is_some())
-            .then_some(Self {
-                temperature: p.temperature,
-                top_p: p.top_p,
-                top_k: p.top_k,
-                seed: p.seed,
-            })
+        let has_any = p.temperature.is_some()
+            || p.top_p.is_some()
+            || p.top_k.is_some()
+            || p.seed.is_some()
+            || p.presence_penalty.is_some()
+            || p.frequency_penalty.is_some()
+            || p.repetition_penalty.is_some()
+            || p.min_tokens.is_some()
+            || p.logprobs.is_some()
+            || p.top_logprobs.is_some()
+            || p.response_format.is_some()
+            || p.tool_choice.is_some();
+        has_any.then(|| Self {
+            temperature: p.temperature,
+            top_p: p.top_p,
+            top_k: p.top_k,
+            seed: p.seed,
+            presence_penalty: p.presence_penalty,
+            frequency_penalty: p.frequency_penalty,
+            repetition_penalty: p.repetition_penalty,
+            min_tokens: p.min_tokens,
+            logprobs: p.logprobs,
+            top_logprobs: p.top_logprobs,
+            response_format: p.response_format.clone(),
+            tool_choice: p.tool_choice.clone(),
+        })
+    }
+}
+
+pub fn cache_ttl_to_wire(tier: CacheTtlTier) -> i32 {
+    match tier {
+        CacheTtlTier::Unspecified => wire::CacheTtlTier::CacheTtlUnspecified as i32,
+        CacheTtlTier::Ttl5m => wire::CacheTtlTier::CacheTtl5m as i32,
+        CacheTtlTier::Ttl1h => wire::CacheTtlTier::CacheTtl1h as i32,
+    }
+}
+
+pub fn cache_ttl_from_wire(raw: i32) -> CacheTtlTier {
+    match wire::CacheTtlTier::try_from(raw) {
+        Ok(wire::CacheTtlTier::CacheTtl5m) => CacheTtlTier::Ttl5m,
+        Ok(wire::CacheTtlTier::CacheTtl1h) => CacheTtlTier::Ttl1h,
+        _ => CacheTtlTier::Unspecified,
     }
 }
 
@@ -64,6 +109,7 @@ pub struct InferSubmit {
     pub remote_kv: Option<RemoteKvHint>,
     pub sampling: Option<InferSampling>,
     pub multimodal_items: Vec<InferMultimodalItem>,
+    pub cache_ttl_tier: CacheTtlTier,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +131,7 @@ pub struct InferEvent {
     pub request_id: String,
     pub new_token_ids: Vec<TokenId>,
     pub completion: Option<InferCompletion>,
+    pub cache_usage: Option<CacheUsage>,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -228,9 +275,15 @@ fn decode_wire_event(ev: wire::RequestEvent) -> InferEvent {
         }
         None => None,
     };
+    let cache_usage = ev.cache_usage.map(|cu| CacheUsage {
+        cached_tokens: cu.cached_tokens,
+        cache_write_tokens: cu.cache_write_tokens,
+        cache_ttl_tier: cache_ttl_from_wire(cu.cache_ttl_tier),
+    });
     InferEvent {
         request_id: ev.request_id,
         new_token_ids: ev.new_token_ids,
         completion,
+        cache_usage,
     }
 }

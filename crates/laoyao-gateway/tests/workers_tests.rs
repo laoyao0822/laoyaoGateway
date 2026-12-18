@@ -40,6 +40,7 @@ fn mock_assets() -> Arc<ModelAssets> {
         eos_token_ids: vec![0],
         max_context_tokens: 8192,
         thinking_enabled: false,
+        vision: None,
     });
     Arc::new(ModelAssets::new(text))
 }

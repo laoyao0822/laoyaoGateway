@@ -18,7 +18,7 @@ use crate::control::strategy::{build_routing_engine, StrategyConfig};
 use crate::protocol::internal::{
     DeploymentMode, GatewayError, ModelVariant, RemoteKvHint, TokenId,
 };
-use crate::state::GatewayState;
+use crate::state::{GatewayState, MultimodalSpanRef};
 
 struct DropGuard(Option<Box<dyn FnOnce() + Send>>);
 
@@ -137,6 +137,7 @@ pub trait ControlPlane: Send + Sync {
         variant: &ModelVariant,
         session_id: Option<&str>,
         prefix_tokens: &[TokenId],
+        mm_spans: &[MultimodalSpanRef],
         excluded: &[String],
     ) -> Result<SelectedInstance, GatewayError>;
 
@@ -158,6 +159,7 @@ pub trait ControlPlane: Send + Sync {
         _instance_id: &str,
         _prompt_tokens: &[TokenId],
         _emitted_tokens: &[TokenId],
+        _mm_spans: &[MultimodalSpanRef],
     ) {
     }
 
@@ -240,6 +242,7 @@ impl ControlPlane for GatewayControlPlane {
         variant: &ModelVariant,
         session_id: Option<&str>,
         prefix_tokens: &[TokenId],
+        mm_spans: &[MultimodalSpanRef],
         excluded: &[String],
     ) -> Result<SelectedInstance, GatewayError> {
         self.routing.select_prefill(
@@ -248,6 +251,7 @@ impl ControlPlane for GatewayControlPlane {
             variant,
             session_id,
             prefix_tokens,
+            mm_spans,
             excluded,
         )
     }
@@ -273,6 +277,7 @@ impl ControlPlane for GatewayControlPlane {
         instance_id: &str,
         prompt_tokens: &[TokenId],
         emitted_tokens: &[TokenId],
+        mm_spans: &[MultimodalSpanRef],
     ) {
         let total = prompt_tokens.len().saturating_add(emitted_tokens.len());
         if emitted_tokens.is_empty() || total < self.min_prefix_tokens {
@@ -281,10 +286,13 @@ impl ControlPlane for GatewayControlPlane {
         let mut full_tokens = Vec::with_capacity(total);
         full_tokens.extend_from_slice(prompt_tokens);
         full_tokens.extend_from_slice(emitted_tokens);
-        self.state
-            .affinity
-            .prefixes
-            .record_local(variant, &full_tokens, instance_id, self.state.now());
+        self.state.affinity.prefixes.record_local_with_mm(
+            variant,
+            &full_tokens,
+            mm_spans,
+            instance_id,
+            self.state.now(),
+        );
     }
 
     fn is_ready(&self) -> bool {

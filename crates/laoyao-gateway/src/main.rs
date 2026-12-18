@@ -94,12 +94,10 @@ async fn run() -> Result<(), String> {
         TextRunner::new(cfg.to_text_runner_config())
             .map_err(|e| format!("init text runner failed: {e}"))?,
     );
-    let orchestrator = Arc::new(PipelineOrchestrator::new(
-        control,
-        client,
-        text_runner,
-        cfg.to_pipeline_config(),
-    ));
+    let orchestrator = Arc::new(
+        PipelineOrchestrator::new(control, client, text_runner, cfg.to_pipeline_config())
+            .with_telemetry(state.telemetry.clone()),
+    );
 
     let cancel = CancellationToken::new();
 

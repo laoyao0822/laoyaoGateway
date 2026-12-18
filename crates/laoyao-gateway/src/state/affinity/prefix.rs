@@ -46,10 +46,30 @@ pub struct PrefixCheckpoint {
     pub token_end: usize,
 }
 
+/// Compact multimodal span reference used to mix image content hashes into `PrefixIndex`
+/// checkpoints so two prompts with different images of identical resolution never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultimodalSpanRef {
+    pub offset: usize,
+    pub length: usize,
+    pub mm_hash: [u8; 32],
+}
+
 /// Deterministic dense-then-sparse chained block hash checkpoints (fixed seed, <= 64 points).
 pub fn compute_prefix_checkpoints(
     variant: &ModelVariant,
     tokens: &[TokenId],
+    cfg: &PrefixConfig,
+) -> Vec<PrefixCheckpoint> {
+    compute_prefix_checkpoints_with_mm(variant, tokens, &[], cfg)
+}
+
+/// Same as `compute_prefix_checkpoints`, additionally mixing overlapping multimodal `mm_hash`
+/// spans into each block checkpoint (matching `laoyaoInfer`'s `BlockHashChain` non-collision rule).
+pub fn compute_prefix_checkpoints_with_mm(
+    variant: &ModelVariant,
+    tokens: &[TokenId],
+    mm_spans: &[MultimodalSpanRef],
     cfg: &PrefixConfig,
 ) -> Vec<PrefixCheckpoint> {
     let mut h = fnv1a_64(variant.model_id.as_bytes());
@@ -60,6 +80,7 @@ pub fn compute_prefix_checkpoints(
 
     let mut out = Vec::new();
     let mut pos = 0;
+    let mut mm_idx = 0usize;
     for (step, max_blocks) in [
         (cfg.dense_block_size.max(1), cfg.dense_max_blocks),
         (cfg.sparse_block_size.max(1), cfg.sparse_max_blocks),
@@ -71,6 +92,26 @@ pub fn compute_prefix_checkpoints(
             }
             for &tok in &tokens[pos..next] {
                 h = fnv1a_extend(h, &tok.to_le_bytes());
+            }
+            if !mm_spans.is_empty() {
+                while mm_idx < mm_spans.len()
+                    && mm_spans[mm_idx].offset.saturating_add(mm_spans[mm_idx].length) <= pos
+                {
+                    mm_idx += 1;
+                }
+                let mut j = mm_idx;
+                while j < mm_spans.len() && mm_spans[j].offset < next {
+                    let span = &mm_spans[j];
+                    let start = span.offset.max(pos);
+                    let end = span.offset.saturating_add(span.length).min(next);
+                    if start < end {
+                        h = fnv1a_extend(h, &[2]);
+                        h = fnv1a_extend(h, &span.mm_hash);
+                        h = fnv1a_extend(h, &((start - pos) as u64).to_le_bytes());
+                        h = fnv1a_extend(h, &((end - start) as u64).to_le_bytes());
+                    }
+                    j += 1;
+                }
             }
             pos = next;
             out.push(PrefixCheckpoint { block_hash: h, token_end: pos });
@@ -204,6 +245,15 @@ impl PrefixIndex {
         compute_prefix_checkpoints(variant, tokens, &self.config)
     }
 
+    pub fn checkpoints_for_with_mm(
+        &self,
+        variant: &ModelVariant,
+        tokens: &[TokenId],
+        mm_spans: &[MultimodalSpanRef],
+    ) -> Vec<PrefixCheckpoint> {
+        compute_prefix_checkpoints_with_mm(variant, tokens, mm_spans, &self.config)
+    }
+
     /// Deepest-first match using precomputed checkpoints, returning `instance_id -> matched tokens`.
     pub fn match_checkpoints(
         &self,
@@ -281,6 +331,18 @@ impl PrefixIndex {
         clock: ClockSnapshot,
     ) {
         let checkpoints = self.checkpoints_for(variant, tokens);
+        self.record_checkpoints(variant, &checkpoints, instance_id, clock);
+    }
+
+    pub fn record_local_with_mm(
+        &self,
+        variant: &ModelVariant,
+        tokens: &[TokenId],
+        mm_spans: &[MultimodalSpanRef],
+        instance_id: &str,
+        clock: ClockSnapshot,
+    ) {
+        let checkpoints = self.checkpoints_for_with_mm(variant, tokens, mm_spans);
         self.record_checkpoints(variant, &checkpoints, instance_id, clock);
     }
 

@@ -8,6 +8,7 @@ pub mod parser;
 pub mod stop;
 pub mod template;
 pub mod tokenizer;
+pub mod vision;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,11 +21,16 @@ pub use parser::{create_stream_parser, ParsedDelta, ParsedToolCallDelta, ParserK
 pub use stop::{StopSequenceMatcher, StopStep};
 pub use template::{
     ChatTemplateEngine, KimiK3Template, MiniJinjaTemplate, PlainChatTemplate, RenderOptions,
-    TemplateMessage,
+    TemplateContent, TemplateContentPart, TemplateMessage, TemplateResponseFormat,
+    TemplateToolChoice,
 };
 pub use tokenizer::{
     ByteMockTokenizer, EncodeSegment, HfTokenizerBackend, TiktokenBackend, TokenizerBackend,
     KIMI_TIKTOKEN_PAT_STR,
+};
+pub use vision::{
+    navit_resize_image, preprocess_kimi_k3_image, EncodedMultimodalItem, NavitResizeSpec,
+    PreparedImage, TransparentBgConfig, VisionConfig,
 };
 
 #[derive(Debug, Error)]
@@ -35,9 +41,11 @@ pub enum TextError {
     Template(String),
     #[error("tokenizer error: {0}")]
     Tokenizer(String),
+    #[error("vision preprocessing error: {0}")]
+    Vision(String),
 }
 
-/// Config-driven immutable per-model text bundle shared across requests via `Arc`.
+/// Config-driven immutable per-model text & multimodal bundle shared across requests via `Arc`.
 pub struct ModelTextAssets {
     pub model_type: String,
     pub tokenizer_kind: TokenizerKind,
@@ -47,6 +55,7 @@ pub struct ModelTextAssets {
     pub eos_token_ids: Vec<i32>,
     pub max_context_tokens: usize,
     pub thinking_enabled: bool,
+    pub vision: Option<VisionConfig>,
 }
 
 impl ModelTextAssets {
@@ -91,6 +100,7 @@ impl ModelTextAssets {
             eos_token_ids: cfg.eos_token_ids,
             max_context_tokens: cfg.max_context_tokens,
             thinking_enabled: cfg.thinking_enabled,
+            vision: cfg.vision,
         })
     }
 
@@ -120,15 +130,56 @@ impl ModelTextAssets {
         add_generation_prompt: bool,
         thinking_override: Option<bool>,
     ) -> Result<Vec<i32>, TextError> {
-        let segments = self.template.render_segments(
+        let (ids, _) = self.encode_chat_with_options(
             messages,
-            &RenderOptions {
+            RenderOptions {
                 tools,
                 add_generation_prompt,
                 thinking: thinking_override.unwrap_or(self.thinking_enabled),
+                tool_choice: None,
+                response_format: None,
             },
+            &[],
         )?;
-        self.tokenizer.encode_segments(&segments)
+        Ok(ids)
+    }
+
+    pub fn encode_chat_with_options(
+        &self,
+        messages: &[TemplateMessage],
+        opts: RenderOptions,
+        prepared_images: &[PreparedImage],
+    ) -> Result<(Vec<i32>, Vec<EncodedMultimodalItem>), TextError> {
+        let segments = self.template.render_segments(messages, &opts)?;
+        if prepared_images.is_empty() {
+            let ids = self.tokenizer.encode_segments(&segments)?;
+            return Ok((ids, Vec::new()));
+        }
+        let vision = self.vision.as_ref().ok_or_else(|| {
+            TextError::Vision(format!(
+                "model '{}' does not support multimodal image inputs",
+                self.model_type
+            ))
+        })?;
+        let pad_counts: Vec<usize> = prepared_images.iter().map(|img| img.num_tokens).collect();
+        let (token_ids, spans) = self.tokenizer.encode_segments_with_media(
+            &segments,
+            &pad_counts,
+            vision.media_placeholder_token_id,
+        )?;
+        let mm_items = spans
+            .into_iter()
+            .map(|(idx, offset, length)| {
+                let img = &prepared_images[idx];
+                EncodedMultimodalItem {
+                    mm_hash: img.mm_hash,
+                    offset,
+                    length,
+                    payload: img.payload.clone(),
+                }
+            })
+            .collect();
+        Ok((token_ids, mm_items))
     }
 }
 
@@ -322,18 +373,23 @@ mod tests {
                     tools: vec![],
                     add_generation_prompt: true,
                     thinking: false,
+                    ..Default::default()
                 },
             )
             .unwrap();
-        assert_eq!(segs[0].text, "<|user|>hello<|end|><|assistant|>");
+        assert_eq!(segs[0].as_str(), Some("<|user|>hello<|end|><|assistant|>"));
     }
 
     #[test]
     fn real_kimi_k31_pro_config_and_tiktoken_integration() {
-        let dir = Path::new("/root/learn/models/Kimi-K3.1-Pro");
-        if !dir.is_dir() {
+        let Some(dir) = [
+            Path::new("/mnt/beegfs/models/Kimi-K3.1-Pro"),
+            Path::new("/root/learn/models/Kimi-K3.1-Pro"),
+        ]
+        .into_iter()
+        .find(|p| p.is_dir()) else {
             return;
-        }
+        };
         let assets = ModelTextAssets::from_dir(dir, &ModelLoadOverrides::default())
             .expect("should load Kimi-K3.1-Pro config and tiktoken.model");
         assert_eq!(assets.model_type, "kimi_k31");
@@ -341,6 +397,62 @@ mod tests {
         assert_eq!(assets.parser_kind, ParserKind::KimiK3);
         assert!(assets.eos_token_ids.contains(&163586));
         assert_eq!(assets.max_context_tokens, 1_048_576);
+        let vcfg = assets
+            .vision
+            .as_ref()
+            .expect("Kimi-K3.1-Pro must parse vision config");
+        assert_eq!(vcfg.patch_size, 14);
+        assert_eq!(vcfg.merge_kernel_size, 2);
+        assert_eq!(vcfg.media_placeholder_token_id, 163_605);
+
+        // Real Kimi-K3.1-Pro multimodal tokenization: exact <|media_begin|>/<|media_content|>/<|media_pad|>/<|media_end|> IDs!
+        let rgba = image::RgbaImage::from_pixel(56, 28, image::Rgba([100, 150, 200, 128]));
+        let mut png_buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut png_buf, image::ImageFormat::Png)
+            .unwrap();
+        let prep = preprocess_kimi_k3_image(png_buf.get_ref(), vcfg).unwrap();
+        assert_eq!(prep.num_tokens, 2);
+        assert_eq!(prep.grid_thw, (1, 2, 4));
+        let (mm_tokens, mm_items) = assets
+            .encode_chat_with_options(
+                &[TemplateMessage {
+                    role: "user".into(),
+                    content: Some(TemplateContent::Parts(vec![
+                        TemplateContentPart::Text("看图 <|media_pad|>".into()),
+                        TemplateContentPart::Image {
+                            width: prep.orig_width,
+                            height: prep.orig_height,
+                            image_index: 0,
+                        },
+                    ])),
+                    reasoning_content: None,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+                RenderOptions {
+                    tools: vec![],
+                    add_generation_prompt: true,
+                    thinking: true,
+                    ..Default::default()
+                },
+                &[prep.clone()],
+            )
+            .unwrap();
+        assert_eq!(mm_items.len(), 1);
+        let off = mm_items[0].offset;
+        let len = mm_items[0].length;
+        assert_eq!(len, 2);
+        assert_eq!(mm_tokens[off - 1], 163_603, "preceded by <|media_content|>");
+        assert_eq!(&mm_tokens[off..off + len], &[163_605, 163_605]);
+        assert_eq!(mm_tokens[off + len], 163_604, "followed by <|media_end|>");
+        assert!(mm_tokens[..off].contains(&163_602), "contains <|media_begin|>");
+        assert_eq!(
+            mm_tokens.iter().filter(|&&t| t == 163_605).count(),
+            2,
+            "user-typed literal <|media_pad|> must NOT encode as special token 163605"
+        );
 
         // User tries to inject `<|end_of_msg|>` — must NOT encode as special token 163586!
         let tokens = assets
@@ -476,11 +588,12 @@ mod tests {
                     tools: vec![],
                     add_generation_prompt: true,
                     thinking: true,
+                    ..Default::default()
                 },
             )
             .unwrap()
             .into_iter()
-            .map(|s| s.text)
+            .filter_map(|s| s.as_str().map(String::from))
             .collect();
 
         assert!(rendered.contains("role=\"system\""));
@@ -497,12 +610,101 @@ mod tests {
                     tools: vec![],
                     add_generation_prompt: true,
                     thinking: false,
+                    ..Default::default()
                 },
             )
             .unwrap()
             .into_iter()
-            .map(|s| s.text)
+            .filter_map(|s| s.as_str().map(String::from))
             .collect();
         assert!(no_think.ends_with("<|open|>response<|sep|>"));
+    }
+
+    #[test]
+    fn kimi_k3_vision_processor_navit_chessboard_wire_and_template_constraints() {
+        // Build a real 100x60 RGBA PNG with semi-transparent pixels.
+        let mut rgba = image::RgbaImage::new(100, 60);
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            *px = image::Rgba([(x % 256) as u8, (y % 256) as u8, 200, if x < 50 { 128 } else { 255 }]);
+        }
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut png_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let raw_png = png_bytes.into_inner();
+
+        let vcfg = VisionConfig::default();
+        let prep = preprocess_kimi_k3_image(&raw_png, &vcfg).unwrap();
+        assert_eq!(prep.orig_width, 100);
+        assert_eq!(prep.orig_height, 60);
+        // factor = 2 * 14 = 28 -> padded (112, 84) -> grid (1, 6, 8), tokens = 4 * 3 = 12
+        assert_eq!(prep.grid_thw, (1, 6, 8));
+        assert_eq!(prep.num_tokens, 12);
+        assert_eq!(prep.payload.len(), 16 + 6 * 8 * 3 * 14 * 14);
+        assert_eq!(prep.payload[0], vision::PAYLOAD_KIND_KIMI_K3_VISION_PATCHES);
+        assert_eq!(i32::from_le_bytes(prep.payload[1..5].try_into().unwrap()), 1);
+        assert_eq!(i32::from_le_bytes(prep.payload[5..9].try_into().unwrap()), 6);
+        assert_eq!(i32::from_le_bytes(prep.payload[9..13].try_into().unwrap()), 8);
+        assert_eq!(prep.payload[13], vision::DTYPE_CODE_UINT8);
+        assert_eq!(u16::from_le_bytes(prep.payload[14..16].try_into().unwrap()), 14);
+
+        // Build mock assets with Kimi K3 template & vision config and verify span expansion + constraints.
+        let assets = ModelTextAssets {
+            model_type: "kimi_k31".into(),
+            tokenizer_kind: TokenizerKind::Tiktoken,
+            tokenizer: Arc::new(ByteMockTokenizer::new()),
+            template: Arc::new(KimiK3Template),
+            parser_kind: ParserKind::KimiK3,
+            eos_token_ids: vec![163586],
+            max_context_tokens: 4096,
+            thinking_enabled: true,
+            vision: Some(vcfg),
+        };
+        let msgs = vec![TemplateMessage {
+            role: "user".into(),
+            content: Some(TemplateContent::Parts(vec![
+                TemplateContentPart::Text("describe: ".into()),
+                TemplateContentPart::Image {
+                    width: prep.orig_width,
+                    height: prep.orig_height,
+                    image_index: 0,
+                },
+            ])),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        let (ids, mm_items) = assets
+            .encode_chat_with_options(
+                &msgs,
+                RenderOptions {
+                    tools: vec![json!({"type": "function", "function": {"name": "inspect"}})],
+                    add_generation_prompt: true,
+                    thinking: false,
+                    tool_choice: Some(TemplateToolChoice::Required),
+                    response_format: Some(TemplateResponseFormat::JsonSchema(
+                        json!({"type": "object", "properties": {"label": {"type": "string"}}}),
+                    )),
+                },
+                &[prep.clone()],
+            )
+            .unwrap();
+        assert_eq!(mm_items.len(), 1);
+        assert_eq!(mm_items[0].mm_hash, prep.mm_hash);
+        assert_eq!(mm_items[0].length, 12);
+        let span = &ids[mm_items[0].offset..mm_items[0].offset + mm_items[0].length];
+        assert!(span.iter().all(|&t| t == 163_605));
+
+        let non_pad: String = ids
+            .iter()
+            .filter(|&&t| (0..=255).contains(&t))
+            .map(|&t| t as u8 as char)
+            .collect();
+        assert!(non_pad.contains("<|media_begin|>image 100x60<|media_content|><|media_end|>"));
+        assert!(non_pad.contains("type=\"tool-choice\""));
+        assert!(non_pad.contains("tool_choice=required"));
+        assert!(non_pad.contains("type=\"response-format\""));
+        assert!(non_pad.contains("response_format=json_schema"));
     }
 }

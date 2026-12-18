@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::control::SelectedInstance;
 use crate::protocol::internal::{GatewayError, ModelVariant, TokenId};
 use crate::state::{
-    ClockSnapshot, GatewayState, PoolLoadView, PoolRole, VariantPool,
+    ClockSnapshot, GatewayState, MultimodalSpanRef, PoolLoadView, PoolRole, VariantPool,
 };
 
 pub use sampler::{is_excluded, EvaluatedCandidate, PoolSampler, SampleQuery};
@@ -40,6 +40,7 @@ pub struct PrefillContext<'a> {
     pub pool_view: Option<Arc<PoolLoadView>>,
     pub session_id: Option<&'a str>,
     pub prefix_tokens: &'a [TokenId],
+    pub mm_spans: &'a [MultimodalSpanRef],
     pub excluded: &'a [String],
     pub now: ClockSnapshot,
 }
@@ -136,6 +137,7 @@ impl RoutingEngine {
         variant: &ModelVariant,
         session_id: Option<&str>,
         prefix_tokens: &[TokenId],
+        mm_spans: &[MultimodalSpanRef],
         excluded: &[String],
     ) -> Result<SelectedInstance, GatewayError> {
         let snapshot = state.snapshot();
@@ -154,6 +156,7 @@ impl RoutingEngine {
             pool_view,
             session_id,
             prefix_tokens,
+            mm_spans,
             excluded,
             now: state.now(),
         };

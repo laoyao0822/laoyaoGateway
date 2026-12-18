@@ -11,18 +11,21 @@ use tokio_util::sync::CancellationToken;
 
 use crate::execution::ingress::auth::{api_key_middleware, ApiKeyAuth};
 use crate::execution::ingress::sse::{
-    collect_chat_response, collect_completion_response, error_into_response, sse_response,
+    apply_cache_headers, collect_chat_response, collect_completion_response, error_into_response,
+    sse_response, DisconnectCancelGuard,
 };
 use crate::execution::pipeline::PipelineOrchestrator;
 use crate::protocol::internal::{
     ChatMessage, GatewayError, InferenceRequest, RequestInput, SamplingParams, TokenizeRequest,
+    ToolChoice,
 };
 use crate::protocol::openai::{
     ChatCompletionRequest, CommonRequestParams, CompletionRequest, ModelObject, ModelsListResponse,
     OpenAiChatMessage, TokenizeHttpRequest, TokenizeHttpResponse,
 };
 
-pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// 128 MiB default HTTP body limit to accommodate long contexts and up to 600 inline images.
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 pub fn default_session_headers() -> Vec<String> {
     vec![
@@ -118,41 +121,103 @@ fn extract_session_id(
 }
 
 fn convert_messages(raw: Vec<OpenAiChatMessage>) -> Result<Vec<ChatMessage>, GatewayError> {
-    raw.into_iter().map(OpenAiChatMessage::into_internal).collect()
+    raw.into_iter()
+        .map(OpenAiChatMessage::into_internal)
+        .collect()
+}
+
+fn record_ingress_error(
+    state: &IngressState,
+    model: &str,
+    headers: &HeaderMap,
+    err: GatewayError,
+) -> Response {
+    let version = header_str(headers, "x-model-version").unwrap_or_else(|| "unknown".into());
+    state.orchestrator.telemetry().record_outcome(
+        model,
+        &version,
+        err.status_code().as_u16(),
+        err.error_type(),
+    );
+    error_into_response(err)
 }
 
 async fn dispatch_inference(
     state: Arc<IngressState>,
     headers: HeaderMap,
     model: String,
-    input: RequestInput,
+    mut input: RequestInput,
     mut common: CommonRequestParams,
     max_completion_tokens: Option<u64>,
+    tool_choice: Option<ToolChoice>,
 ) -> Response {
     let is_chat = matches!(input, RequestInput::Chat { .. });
     let stream = common.stream.unwrap_or(false);
-    let include_usage = common.stream_options.as_ref().map_or(false, |o| o.include_usage);
+    let include_usage = common
+        .stream_options
+        .as_ref()
+        .map_or(false, |o| o.include_usage);
     let session_id = extract_session_id(&state.config, &headers, &mut common);
 
+    let cache_ttl_tier = match common.resolve_cache_ttl_tier() {
+        Ok(t) => t,
+        Err(err) => return record_ingress_error(&state, &model, &headers, err),
+    };
+    let response_format = match common.response_format.take().map(|r| r.into_internal()).transpose() {
+        Ok(rf) => rf,
+        Err(err) => return record_ingress_error(&state, &model, &headers, err),
+    };
+    let (mut logprobs, top_logprobs) = match common.logprobs.take() {
+        Some(lp) => lp.into_flags(common.top_logprobs),
+        None => (None, common.top_logprobs),
+    };
+    if top_logprobs.is_some() && logprobs.is_none() {
+        logprobs = Some(true);
+    }
+
+    let explicit_max_opt = max_completion_tokens.or(common.max_tokens);
     let sampling = SamplingParams {
-        max_new_tokens: max_completion_tokens
-            .or(common.max_tokens)
-            .unwrap_or(state.config.default_max_new_tokens),
+        max_new_tokens: explicit_max_opt.unwrap_or(state.config.default_max_new_tokens),
+        explicit_max_tokens: explicit_max_opt.is_some(),
         stop: common.stop.map(|s| s.into_vec()).unwrap_or_default(),
         stop_token_ids: common.stop_token_ids.unwrap_or_default(),
         temperature: common.temperature,
         top_p: common.top_p,
         top_k: common.top_k,
         seed: common.seed,
+        presence_penalty: common.presence_penalty,
+        frequency_penalty: common.frequency_penalty,
+        repetition_penalty: common.repetition_penalty,
+        min_tokens: common.min_tokens,
+        logprobs,
+        top_logprobs,
+        response_format: response_format.clone(),
+        tool_choice: tool_choice.clone(),
     };
-    if let Err(err) = sampling.validate() {
-        return error_into_response(err);
+
+    let tools_slice: &[serde_json::Value] = match &input {
+        RequestInput::Chat { tools, .. } => tools.as_slice(),
+        RequestInput::Prompt(_) => &[],
+    };
+    if let Err(err) = sampling.validate(tools_slice) {
+        return record_ingress_error(&state, &model, &headers, err);
+    }
+
+    if let RequestInput::Chat {
+        tool_choice: ref mut tc_slot,
+        response_format: ref mut rf_slot,
+        ..
+    } = input
+    {
+        *tc_slot = tool_choice;
+        *rf_slot = response_format;
     }
 
     let req = InferenceRequest {
         logical_model: model,
         explicit_version: header_str(&headers, "x-model-version"),
         session_id,
+        cache_ttl_tier,
         input,
         sampling,
         stream,
@@ -160,27 +225,41 @@ async fn dispatch_inference(
     };
 
     let cancel_token = CancellationToken::new();
+    // Arm disconnect cancellation BEFORE waiting on Prefill / SSE header commit so a client
+    // disconnecting mid-Prefill immediately cancels upstream GPU compute.
+    let mut guard = DisconnectCancelGuard::new(cancel_token.clone());
     let started = match state
         .orchestrator
-        .start_inference(req, cancel_token.clone())
+        .start_inference(req, cancel_token)
         .await
     {
         Ok(s) => s,
-        Err(err) => return error_into_response(err),
+        Err(err) => {
+            guard.disarm();
+            return error_into_response(err);
+        }
     };
 
     if stream {
-        return sse_response(started, is_chat, include_usage, cancel_token);
+        return sse_response(started, is_chat, include_usage, guard);
     }
 
     if is_chat {
-        match collect_chat_response(started, cancel_token).await {
-            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        match collect_chat_response(started, guard).await {
+            Ok((body, header_meta)) => {
+                let mut resp = (StatusCode::OK, Json(body)).into_response();
+                apply_cache_headers(&mut resp, header_meta);
+                resp
+            }
             Err(err) => error_into_response(err),
         }
     } else {
-        match collect_completion_response(started, cancel_token).await {
-            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        match collect_completion_response(started, guard).await {
+            Ok((body, header_meta)) => {
+                let mut resp = (StatusCode::OK, Json(body)).into_response();
+                apply_cache_headers(&mut resp, header_meta);
+                resp
+            }
             Err(err) => error_into_response(err),
         }
     }
@@ -192,23 +271,32 @@ async fn handle_chat_completions(
     Json(body): Json<ChatCompletionRequest>,
 ) -> Response {
     if body.model.trim().is_empty() || body.messages.is_empty() {
-        return error_into_response(GatewayError::InvalidRequest(
-            "model and messages must be non-empty".into(),
-        ));
+        return record_ingress_error(
+            &state,
+            body.model.trim(),
+            &headers,
+            GatewayError::InvalidRequest("model and messages must be non-empty".into()),
+        );
     }
     let thinking = match body.resolve_thinking_override() {
         Ok(t) => t,
-        Err(err) => return error_into_response(err),
+        Err(err) => return record_ingress_error(&state, &body.model, &headers, err),
+    };
+    let tool_choice = match body.tool_choice.map(|tc| tc.into_internal()).transpose() {
+        Ok(tc) => tc,
+        Err(err) => return record_ingress_error(&state, &body.model, &headers, err),
     };
     let messages = match convert_messages(body.messages) {
         Ok(m) => m,
-        Err(err) => return error_into_response(err),
+        Err(err) => return record_ingress_error(&state, &body.model, &headers, err),
     };
     let input = RequestInput::Chat {
         messages,
         tools: body.tools.unwrap_or_default(),
         add_generation_prompt: true,
         thinking,
+        tool_choice: None,
+        response_format: None,
     };
     dispatch_inference(
         state,
@@ -217,6 +305,7 @@ async fn handle_chat_completions(
         input,
         body.common,
         body.max_completion_tokens,
+        tool_choice,
     )
     .await
 }
@@ -227,9 +316,12 @@ async fn handle_completions(
     Json(body): Json<CompletionRequest>,
 ) -> Response {
     if body.model.trim().is_empty() {
-        return error_into_response(GatewayError::InvalidRequest(
-            "model must be non-empty".into(),
-        ));
+        return record_ingress_error(
+            &state,
+            "",
+            &headers,
+            GatewayError::InvalidRequest("model must be non-empty".into()),
+        );
     }
     dispatch_inference(
         state,
@@ -237,6 +329,7 @@ async fn handle_completions(
         body.model,
         RequestInput::Prompt(body.prompt),
         body.common,
+        None,
         None,
     )
     .await
@@ -287,6 +380,8 @@ async fn handle_tokenize(
                 tools: body.tools.unwrap_or_default(),
                 add_generation_prompt: body.add_generation_prompt.unwrap_or(true),
                 thinking: None,
+                tool_choice: None,
+                response_format: None,
             }
         }
         (_, Some(prompt)) => RequestInput::Prompt(prompt),

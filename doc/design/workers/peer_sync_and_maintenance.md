@@ -22,11 +22,10 @@
 ### 模块分工
 - **`maintenance/mod.rs`**：`MaintenanceWorker`，按 `gc_interval_ms`（默认 `15_000ms`）周期调用 `state.gc_stale()`，回收已下线实例软状态、过期/废弃版本的 Session/Prefix 条目、零并发废弃模型配额桶以及不再引用的旧模型文本资产。
 - **`maintenance/metrics.rs`**：零外部框架依赖的 Prometheus 文本格式（`text/plain; version=0.0.4; charset=utf-8`）渲染器与可选独立 Admin 路由（`/health`、`/ready`、`/metrics`）：
-  - 直接消费 `GatewayState::stats()` 输出核心运维指标：
-    - `laoyao_gateway_lifecycle_state`（0=Starting / 1=Ready / 2=Draining）
-    - `laoyao_gateway_topology_revision`、`laoyao_gateway_active_gateways`
-    - `laoyao_gateway_inflight_requests`（全局与按 `model` 标签）
-    - `laoyao_gateway_instances_total`、`laoyao_gateway_healthy_pool_entries`、`laoyao_gateway_draining_instances`、`laoyao_gateway_open_circuits`
-    - `laoyao_gateway_cached_assets`
-    - `laoyao_gateway_sync_latest_seq`、`laoyao_gateway_sync_queued_deltas`、`laoyao_gateway_sync_dropped_deltas_total`、`laoyao_gateway_sync_clock_clamped_total`、`laoyao_gateway_sync_domain_records{domain="..."}`
+  - 直接消费 `GatewayState::stats()` 与 `GatewayState::telemetry`（`state/telemetry.rs`）输出完整运维与业务可观测指标（对接 `tai-monitoring`）：
+    - 生命周期与拓扑：`laoyao_gateway_lifecycle_state`（0=Starting / 1=Ready / 2=Draining）、`laoyao_gateway_topology_revision`、`laoyao_gateway_active_gateways`、`laoyao_gateway_inflight_requests`（全局与按 `model` 标签）
+    - 实例池与同步：`laoyao_gateway_instances_total`、`laoyao_gateway_healthy_pool_entries`、`laoyao_gateway_draining_instances`、`laoyao_gateway_open_circuits`、`laoyao_gateway_cached_assets`、`laoyao_gateway_sync_*`
+    - 请求延迟直方图（按 `{model, version}` 拆分）：`laoyao_gateway_ttft_seconds`、`laoyao_gateway_tpot_seconds`、`laoyao_gateway_pd_handoff_duration_seconds`
+    - 缓存与用量（按 `{model, version}` 拆分）：`laoyao_gateway_prompt_tokens_total`、`laoyao_gateway_cached_tokens_total`、`laoyao_gateway_cache_write_tokens_total{ttl_tier="5m"|"1h"}`、`laoyao_gateway_completion_tokens_total`、`laoyao_gateway_cache_hit_ratio`
+    - 韧性与错误码分布（按 `{model, version}` 拆分）：`laoyao_gateway_pre_first_token_retries_total`、`laoyao_gateway_requests_total{status_code,error_type}`
   - 当配置 `admin_listen_addr` 时，由独立内网端口仅暴露 `/health`、`/ready`、`/metrics`（公网端口关闭 `/metrics`）；未配置时自动挂载到主 HTTP 端口免鉴权暴露。

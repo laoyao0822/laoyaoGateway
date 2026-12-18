@@ -7,8 +7,10 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::execution::transport::pool::{ChannelPool, TransportConfig};
-use crate::execution::transport::stream::{InferError, InferStage, InferStream, InferSubmit};
-use crate::protocol::internal::RemoteKvMode;
+use crate::execution::transport::stream::{
+    cache_ttl_to_wire, InferError, InferStage, InferStream, InferSubmit,
+};
+use crate::protocol::internal::{RemoteKvMode, ResponseFormat, ToolChoice};
 
 #[async_trait]
 pub trait InferClient: Send + Sync {
@@ -63,6 +65,47 @@ impl InferClient for GrpcInferClient {
             top_p: s.top_p,
             top_k: s.top_k,
             seed: s.seed,
+            presence_penalty: s.presence_penalty,
+            frequency_penalty: s.frequency_penalty,
+            repetition_penalty: s.repetition_penalty,
+            min_tokens: s.min_tokens,
+            logprobs: s.logprobs,
+            top_logprobs: s.top_logprobs,
+            response_format: s.response_format.map(|rf| match rf {
+                ResponseFormat::Text => wire::ResponseFormat {
+                    r#type: wire::response_format::Type::Text as i32,
+                    schema_name: String::new(),
+                    json_schema: String::new(),
+                },
+                ResponseFormat::JsonObject => wire::ResponseFormat {
+                    r#type: wire::response_format::Type::JsonObject as i32,
+                    schema_name: String::new(),
+                    json_schema: String::new(),
+                },
+                ResponseFormat::JsonSchema { name, schema } => wire::ResponseFormat {
+                    r#type: wire::response_format::Type::JsonSchema as i32,
+                    schema_name: name,
+                    json_schema: serde_json::to_string(&schema).unwrap_or_default(),
+                },
+            }),
+            tool_choice: s.tool_choice.map(|tc| match tc {
+                ToolChoice::Auto => wire::ToolChoice {
+                    mode: wire::tool_choice::Mode::Auto as i32,
+                    function_name: String::new(),
+                },
+                ToolChoice::None => wire::ToolChoice {
+                    mode: wire::tool_choice::Mode::None as i32,
+                    function_name: String::new(),
+                },
+                ToolChoice::Required => wire::ToolChoice {
+                    mode: wire::tool_choice::Mode::Required as i32,
+                    function_name: String::new(),
+                },
+                ToolChoice::Function { name } => wire::ToolChoice {
+                    mode: wire::tool_choice::Mode::Function as i32,
+                    function_name: name,
+                },
+            }),
         });
         let strip_payload = submit.stage == InferStage::Decode;
         let multimodal_items = submit
@@ -92,6 +135,7 @@ impl InferClient for GrpcInferClient {
                     remote_kv,
                     sampling,
                     multimodal_items,
+                    cache_ttl_tier: cache_ttl_to_wire(submit.cache_ttl_tier),
                 },
             )),
         };
@@ -129,6 +173,7 @@ mod tests {
     use tonic::{Request, Response, Status, Streaming};
 
     use super::*;
+    use crate::protocol::internal::CacheTtlTier;
     use crate::execution::transport::stream::{
         InferCompletion, InferFinishReason, InferMultimodalItem,
     };
@@ -195,6 +240,7 @@ mod tests {
                                 request_id: req_id.clone(),
                                 new_token_ids: vec![10, 11],
                                 completion: None,
+                                cache_usage: None,
                             }))
                             .await;
                         let _ = tx
@@ -204,6 +250,7 @@ mod tests {
                                 completion: Some(wire::request_event::Completion::FinishReason(
                                     wire::FinishReason::FinishEos as i32,
                                 )),
+                                cache_usage: None,
                             }))
                             .await;
                     }
@@ -218,6 +265,7 @@ mod tests {
                                         export_id: "exp-42".into(),
                                     },
                                 )),
+                                cache_usage: None,
                             }))
                             .await;
                     }
@@ -227,6 +275,7 @@ mod tests {
                                 request_id: req_id.clone(),
                                 new_token_ids: vec![1],
                                 completion: None,
+                                cache_usage: None,
                             }))
                             .await;
                         while let Some(Ok(cmd)) = inbound.next().await {
@@ -294,6 +343,7 @@ mod tests {
                     remote_kv: None,
                     sampling: None,
                     multimodal_items: Vec::new(),
+                    cache_ttl_tier: CacheTtlTier::Ttl5m,
                 },
             )
             .await
@@ -323,6 +373,7 @@ mod tests {
                     remote_kv: None,
                     sampling: None,
                     multimodal_items: Vec::new(),
+                    cache_ttl_tier: CacheTtlTier::Ttl5m,
                 },
             )
             .await
@@ -358,6 +409,7 @@ mod tests {
                         remote_kv: None,
                         sampling: None,
                         multimodal_items: Vec::new(),
+                    cache_ttl_tier: CacheTtlTier::Ttl5m,
                     },
                 )
                 .await
@@ -394,6 +446,7 @@ mod tests {
                     remote_kv: None,
                     sampling: None,
                     multimodal_items: Vec::new(),
+                    cache_ttl_tier: CacheTtlTier::Ttl5m,
                 },
             )
             .await
@@ -411,6 +464,7 @@ mod tests {
                     remote_kv: None,
                     sampling: None,
                     multimodal_items: Vec::new(),
+                    cache_ttl_tier: CacheTtlTier::Ttl5m,
                 },
             )
             .await
@@ -430,6 +484,7 @@ mod tests {
                     remote_kv: None,
                     sampling: None,
                     multimodal_items: Vec::new(),
+                    cache_ttl_tier: CacheTtlTier::Ttl5m,
                 },
             )
             .await
@@ -462,6 +517,7 @@ mod tests {
                     remote_kv: None,
                     sampling: None,
                     multimodal_items: vec![mm.clone()],
+                    cache_ttl_tier: CacheTtlTier::Ttl5m,
                 },
             )
             .await
@@ -480,6 +536,7 @@ mod tests {
                     remote_kv: None,
                     sampling: None,
                     multimodal_items: vec![mm],
+                    cache_ttl_tier: CacheTtlTier::Ttl5m,
                 },
             )
             .await

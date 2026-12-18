@@ -6,7 +6,8 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 pub use prefix::{
-    compute_prefix_checkpoints, PrefixCheckpoint, PrefixConfig, PrefixIndex, PREFIX_DOMAIN_ID,
+    compute_prefix_checkpoints, compute_prefix_checkpoints_with_mm, MultimodalSpanRef,
+    PrefixCheckpoint, PrefixConfig, PrefixIndex, PREFIX_DOMAIN_ID,
 };
 pub use session::{SessionAffinityTable, SessionConfig, SessionLookup, SESSION_DOMAIN_ID};
 

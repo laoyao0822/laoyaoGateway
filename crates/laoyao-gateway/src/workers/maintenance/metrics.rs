@@ -61,6 +61,8 @@ pub fn render_prometheus(state: &GatewayState) -> String {
             );
         }
     }
+
+    state.telemetry.render_prometheus(&mut out);
     out
 }
 

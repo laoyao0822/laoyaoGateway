@@ -5,11 +5,12 @@ use std::sync::Arc;
 use laoyao_gateway::control::ModelAssets;
 use laoyao_gateway::protocol::internal::{DeploymentMode, ModelVariant};
 use laoyao_gateway::state::{
-    compute_prefix_checkpoints, AssetLoaderFn, AssetSpec, CircuitAcquire, CircuitConfig,
-    CircuitState, FullTopology, GatewayState, InferLoadPayload, IngestOutcome, InstanceRole,
-    InstanceSpec, InstanceStatus, LifecycleState, LogicalModelSpec, ModelAssetStore, PeerGateway,
-    PeerLifecycle, PoolRole, PrefixConfig, QuotaReject, RemoteMetrics, RingConfig, SessionConfig,
-    StateClock, StateConfig, SyncConfig, TopologyEvent,
+    compute_prefix_checkpoints, compute_prefix_checkpoints_with_mm, AssetLoaderFn, AssetSpec,
+    CircuitAcquire, CircuitConfig, CircuitState, FullTopology, GatewayState, InferLoadPayload,
+    IngestOutcome, InstanceRole, InstanceSpec, InstanceStatus, LifecycleState, LogicalModelSpec,
+    ModelAssetStore, MultimodalSpanRef, PeerGateway, PeerLifecycle, PoolRole, PrefixConfig,
+    QuotaReject, RemoteMetrics, RingConfig, SessionConfig, StateClock, StateConfig, SyncConfig,
+    TopologyEvent,
 };
 use laoyao_text::{ByteMockTokenizer, KimiK3Template, ModelTextAssets, ParserKind, TokenizerKind};
 
@@ -31,6 +32,7 @@ fn mock_assets() -> Arc<ModelAssets> {
         eos_token_ids: vec![163586],
         max_context_tokens: 8192,
         thinking_enabled: true,
+        vision: None,
     });
     Arc::new(ModelAssets::new(text))
 }
@@ -564,10 +566,14 @@ fn prefix_checkpoints_bounded_and_eviction_and_variant_unload_work() {
 
 #[tokio::test]
 async fn real_kimi_k31_pro_deduplicates_assets_across_weight_versions() {
-    let dir = Path::new("/root/learn/models/Kimi-K3.1-Pro");
-    if !dir.is_dir() {
+    let Some(dir) = [
+        Path::new("/mnt/beegfs/models/Kimi-K3.1-Pro"),
+        Path::new("/root/learn/models/Kimi-K3.1-Pro"),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir()) else {
         return;
-    }
+    };
     let state = GatewayState::new("gw-real", StateConfig::default());
     let v1 = variant("kimi-k3.1-pro", "v1");
     let v2 = variant("kimi-k3.1-pro", "v2");
@@ -666,4 +672,39 @@ fn infer_load_json_and_hybrid_role_match_laoyao_infer_contract() {
     let decoded: LogicalModelSpec = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(decoded.logical_model, "kimi");
     assert_eq!(decoded.variant_assets.len(), 1);
+}
+
+#[test]
+fn prefix_checkpoints_mix_multimodal_hashes_to_prevent_same_resolution_collisions() {
+    let v = variant("kimi-k3.1-pro", "v1");
+    let cfg = PrefixConfig {
+        dense_block_size: 64,
+        dense_max_blocks: 8,
+        ..Default::default()
+    };
+    let mut tokens = vec![100i32; 256];
+    for t in &mut tokens[32..96] {
+        *t = 163_605;
+    }
+
+    let img_a = vec![MultimodalSpanRef {
+        offset: 32,
+        length: 64,
+        mm_hash: [0xAA; 32],
+    }];
+    let img_b = vec![MultimodalSpanRef {
+        offset: 32,
+        length: 64,
+        mm_hash: [0xBB; 32],
+    }];
+
+    let cp_text = compute_prefix_checkpoints(&v, &tokens, &cfg);
+    let cp_a = compute_prefix_checkpoints_with_mm(&v, &tokens, &img_a, &cfg);
+    let cp_a_dup = compute_prefix_checkpoints_with_mm(&v, &tokens, &img_a, &cfg);
+    let cp_b = compute_prefix_checkpoints_with_mm(&v, &tokens, &img_b, &cfg);
+
+    assert_eq!(cp_a, cp_a_dup);
+    assert_ne!(cp_a[0].block_hash, cp_text[0].block_hash);
+    assert_ne!(cp_a[0].block_hash, cp_b[0].block_hash);
+    assert_ne!(cp_a[1].block_hash, cp_b[1].block_hash);
 }

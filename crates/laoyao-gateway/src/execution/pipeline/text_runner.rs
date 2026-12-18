@@ -1,15 +1,31 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use laoyao_text::{ModelTextAssets, TemplateMessage};
+use laoyao_text::{
+    preprocess_kimi_k3_image, ModelTextAssets, PreparedImage, RenderOptions, TemplateContent,
+    TemplateContentPart, TemplateMessage, TemplateResponseFormat, TemplateToolChoice,
+};
+use rayon::prelude::*;
 use tokio::sync::{oneshot, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 use crate::control::ModelAssets;
-use crate::protocol::internal::{GatewayError, RequestInput, TokenId};
+use crate::execution::pipeline::media::{MediaFetchConfig, MediaFetcher};
+use crate::execution::transport::InferMultimodalItem;
+use crate::protocol::internal::{
+    ChatMessage, ContentPart, GatewayError, ImageSource, MessageContent, RequestInput,
+    ResponseFormat, TokenId, ToolChoice,
+};
 
 #[derive(Debug, Clone)]
 pub struct TextRunnerConfig {
     pub num_threads: usize,
     pub max_queue_depth: usize,
+    pub max_images_per_request: usize,
+    pub image_fetch_max_concurrency: usize,
+    pub image_fetch_timeout: Duration,
+    pub max_image_bytes: usize,
+    pub max_total_image_bytes: usize,
 }
 
 impl Default for TextRunnerConfig {
@@ -17,18 +33,105 @@ impl Default for TextRunnerConfig {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        let media = MediaFetchConfig::default();
         Self {
             num_threads: (cores / 2).max(2),
             max_queue_depth: 256,
+            max_images_per_request: media.max_images_per_request,
+            image_fetch_max_concurrency: media.max_concurrency,
+            image_fetch_timeout: media.fetch_timeout,
+            max_image_bytes: media.max_image_bytes,
+            max_total_image_bytes: media.max_total_image_bytes,
         }
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct EncodedPrompt {
+    pub token_ids: Arc<Vec<TokenId>>,
+    pub multimodal_items: Vec<InferMultimodalItem>,
+}
+
 /// Bridges async Tokio I/O tasks to a dedicated bounded CPU thread pool for
-/// chat template rendering and tokenization so long prompts never stall I/O.
+/// multimodal image preprocessing, chat template rendering, and tokenization so
+/// long prompts and large image batches never stall async I/O.
 pub struct TextRunner {
     pool: Arc<rayon::ThreadPool>,
     queue_limit: Arc<Semaphore>,
+    media_fetcher: MediaFetcher,
+}
+
+fn collect_image_sources(messages: &[ChatMessage]) -> Vec<ImageSource> {
+    let mut sources = Vec::new();
+    for msg in messages {
+        if let Some(MessageContent::Parts(parts)) = &msg.content {
+            for part in parts {
+                if let ContentPart::Image(src) = part {
+                    sources.push(src.clone());
+                }
+            }
+        }
+    }
+    sources
+}
+
+fn build_template_messages(
+    messages: Vec<ChatMessage>,
+    prepared_images: &[PreparedImage],
+) -> Vec<TemplateMessage> {
+    let mut img_cursor = 0usize;
+    messages
+        .into_iter()
+        .map(|m| {
+            let content = m.content.map(|c| match c {
+                MessageContent::Text(s) => TemplateContent::Text(s),
+                MessageContent::Parts(parts) => {
+                    let mapped = parts
+                        .into_iter()
+                        .map(|p| match p {
+                            ContentPart::Text(t) => TemplateContentPart::Text(t),
+                            ContentPart::Image(_) => {
+                                let idx = img_cursor;
+                                img_cursor += 1;
+                                let prep = &prepared_images[idx];
+                                TemplateContentPart::Image {
+                                    width: prep.orig_width,
+                                    height: prep.orig_height,
+                                    image_index: idx,
+                                }
+                            }
+                        })
+                        .collect();
+                    TemplateContent::Parts(mapped)
+                }
+            });
+            TemplateMessage {
+                role: m.role,
+                content,
+                reasoning_content: m.reasoning_content,
+                name: m.name,
+                tool_call_id: m.tool_call_id,
+                tool_calls: m.tool_calls,
+            }
+        })
+        .collect()
+}
+
+fn map_tool_choice(tc: Option<ToolChoice>) -> Option<TemplateToolChoice> {
+    tc.map(|c| match c {
+        ToolChoice::Auto => TemplateToolChoice::Auto,
+        ToolChoice::None => TemplateToolChoice::None,
+        ToolChoice::Required => TemplateToolChoice::Required,
+        ToolChoice::Function { name } => TemplateToolChoice::Function(name),
+    })
+}
+
+fn map_response_format(rf: Option<ResponseFormat>) -> Option<TemplateResponseFormat> {
+    rf.map(|r| match r {
+        ResponseFormat::Text => TemplateResponseFormat::Text,
+        ResponseFormat::JsonObject => TemplateResponseFormat::JsonObject,
+        ResponseFormat::JsonSchema { schema, .. } => TemplateResponseFormat::JsonSchema(schema),
+    })
 }
 
 impl TextRunner {
@@ -38,9 +141,17 @@ impl TextRunner {
             .thread_name(|idx| format!("laoyao-text-cpu-{idx}"))
             .build()
             .map_err(|e| GatewayError::Internal(format!("failed to create CPU pool: {e}")))?;
+        let media_fetcher = MediaFetcher::new(MediaFetchConfig {
+            max_images_per_request: config.max_images_per_request,
+            max_concurrency: config.image_fetch_max_concurrency,
+            fetch_timeout: config.image_fetch_timeout,
+            max_image_bytes: config.max_image_bytes,
+            max_total_image_bytes: config.max_total_image_bytes,
+        })?;
         Ok(Self {
             pool: Arc::new(pool),
             queue_limit: Arc::new(Semaphore::new(config.max_queue_depth.max(1))),
+            media_fetcher,
         })
     }
 
@@ -48,7 +159,27 @@ impl TextRunner {
         &self,
         assets: Arc<ModelAssets>,
         input: RequestInput,
-    ) -> Result<Arc<Vec<TokenId>>, GatewayError> {
+        cancel: &CancellationToken,
+    ) -> Result<EncodedPrompt, GatewayError> {
+        // Fetch/validate any image sources asynchronously before entering the CPU pool.
+        let raw_images = match &input {
+            RequestInput::Chat { messages, .. } => {
+                let sources = collect_image_sources(messages);
+                if !sources.is_empty() {
+                    if assets.text.vision.is_none() {
+                        return Err(GatewayError::InvalidRequest(format!(
+                            "model '{}' does not support multimodal image inputs",
+                            assets.text.model_type
+                        )));
+                    }
+                    self.media_fetcher.fetch_all(sources, cancel).await?
+                } else {
+                    Vec::new()
+                }
+            }
+            RequestInput::Prompt(_) => Vec::new(),
+        };
+
         let _queue_permit = self
             .queue_limit
             .clone()
@@ -56,7 +187,7 @@ impl TextRunner {
             .map_err(|_| GatewayError::RateLimited("text encoding queue is full".into()))?;
 
         let text_assets: Arc<ModelTextAssets> = assets.text.clone();
-        let max_ctx = assets.max_context_tokens();
+        let pool = self.pool.clone();
         let (tx, rx) = oneshot::channel();
 
         self.pool.spawn(move || {
@@ -64,44 +195,70 @@ impl TextRunner {
                 RequestInput::Prompt(prompt) => text_assets
                     .tokenizer
                     .encode(&prompt, false)
+                    .map(|ids| EncodedPrompt {
+                        token_ids: Arc::new(ids),
+                        multimodal_items: Vec::new(),
+                    })
                     .map_err(|e| GatewayError::InvalidRequest(e.to_string())),
                 RequestInput::Chat {
                     messages,
                     tools,
                     add_generation_prompt,
                     thinking,
-                } => {
-                    let tmpl_msgs: Vec<TemplateMessage> = messages
+                    tool_choice,
+                    response_format,
+                } => (|| -> Result<EncodedPrompt, GatewayError> {
+                    let prepared_images = if raw_images.is_empty() {
+                        Vec::new()
+                    } else {
+                        let vision_cfg = text_assets.vision.as_ref().ok_or_else(|| {
+                            GatewayError::InvalidRequest(format!(
+                                "model '{}' does not support multimodal image inputs",
+                                text_assets.model_type
+                            ))
+                        })?;
+                        // Parallelize image decoding + NaViT resize + patchify across the CPU pool.
+                        pool.install(|| {
+                            raw_images
+                                .par_iter()
+                                .map(|raw| preprocess_kimi_k3_image(raw, vision_cfg))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?
+                    };
+
+                    let tmpl_msgs = build_template_messages(messages, &prepared_images);
+                    let opts = RenderOptions {
+                        tools,
+                        add_generation_prompt,
+                        thinking: thinking.unwrap_or(text_assets.thinking_enabled),
+                        tool_choice: map_tool_choice(tool_choice),
+                        response_format: map_response_format(response_format),
+                    };
+                    let (token_ids, mm_encoded) = text_assets
+                        .encode_chat_with_options(&tmpl_msgs, opts, &prepared_images)
+                        .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?;
+
+                    let multimodal_items = mm_encoded
                         .into_iter()
-                        .map(|m| TemplateMessage {
-                            role: m.role,
-                            content: m.content,
-                            reasoning_content: m.reasoning_content,
-                            name: m.name,
-                            tool_call_id: m.tool_call_id,
-                            tool_calls: m.tool_calls,
+                        .map(|item| InferMultimodalItem {
+                            mm_hash: item.mm_hash,
+                            offset: item.offset as u64,
+                            length: item.length as u64,
+                            payload: item.payload,
                         })
                         .collect();
-                    text_assets
-                        .encode_chat(&tmpl_msgs, tools, add_generation_prompt, thinking)
-                        .map_err(|e| GatewayError::InvalidRequest(e.to_string()))
-                }
+
+                    Ok(EncodedPrompt {
+                        token_ids: Arc::new(token_ids),
+                        multimodal_items,
+                    })
+                })(),
             };
             let _ = tx.send(result);
         });
 
-        let token_ids = rx
-            .await
-            .map_err(|_| GatewayError::Internal("text CPU worker dropped result".into()))??;
-
-        if max_ctx > 0 && token_ids.len() > max_ctx {
-            return Err(GatewayError::InvalidRequest(format!(
-                "prompt length {} exceeds model max context {}",
-                token_ids.len(),
-                max_ctx
-            )));
-        }
-
-        Ok(Arc::new(token_ids))
+        rx.await
+            .map_err(|_| GatewayError::Internal("text CPU worker dropped result".into()))?
     }
 }

@@ -16,8 +16,8 @@ use laoyao_gateway::execution::pipeline::{
 };
 use laoyao_gateway::execution::transport::{GrpcInferClient, TransportConfig};
 use laoyao_gateway::protocol::internal::{
-    ChatMessage, GatewayError, InferenceRequest, ModelVariant, RemoteKvHint, RequestInput,
-    SamplingParams, StreamEvent, TokenId,
+    CacheTtlTier, ChatMessage, GatewayError, InferenceRequest, ModelVariant, RemoteKvHint,
+    RequestInput, SamplingParams, StreamEvent, TokenId,
 };
 use laoyao_gateway::state::{
     AssetLoaderFn, AssetSpec, CircuitConfig, CircuitState, FullTopology, GatewayState,
@@ -45,6 +45,7 @@ fn dummy_assets() -> Arc<ModelAssets> {
         eos_token_ids: vec![0],
         max_context_tokens: 32_768,
         thinking_enabled: false,
+        vision: None,
     };
     Arc::new(ModelAssets::new(Arc::new(text)))
 }
@@ -414,7 +415,7 @@ async fn session_affinity_cooldown_hysteresis_migration_and_prefix_pull() {
 
     // Turn 1: initial placement on p1 (no pull hint).
     let s1 = control
-        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[])
+        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[], &[])
         .await
         .unwrap();
     assert_eq!(s1.instance_id, "p1");
@@ -441,7 +442,7 @@ async fn session_affinity_cooldown_hysteresis_migration_and_prefix_pull() {
     );
     state.refresh_pool_views();
     let s2 = control
-        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[])
+        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[], &[])
         .await
         .unwrap();
     assert_eq!(s2.instance_id, "p1");
@@ -460,7 +461,7 @@ async fn session_affinity_cooldown_hysteresis_migration_and_prefix_pull() {
     );
     state.refresh_pool_views();
     let s3 = control
-        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[])
+        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[], &[])
         .await
         .unwrap();
     assert_eq!(s3.instance_id, "p2");
@@ -491,7 +492,7 @@ async fn session_affinity_cooldown_hysteresis_migration_and_prefix_pull() {
     );
     state.refresh_pool_views();
     let s4 = control
-        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[])
+        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[], &[])
         .await
         .unwrap();
     assert_eq!(s4.instance_id, "p2", "cooldown prevents ping-pong oscillation");
@@ -508,7 +509,7 @@ async fn session_affinity_cooldown_hysteresis_migration_and_prefix_pull() {
     );
     state.refresh_pool_views();
     let s5 = control
-        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[])
+        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[], &[])
         .await
         .unwrap();
     assert_eq!(s5.instance_id, "p1", "emergency HBM bypasses cooldown");
@@ -538,7 +539,7 @@ async fn session_affinity_cooldown_hysteresis_migration_and_prefix_pull() {
     );
     state.refresh_pool_views();
     let s6 = control
-        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[])
+        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[], &[])
         .await
         .unwrap();
     assert_eq!(s6.instance_id, "p1", "hysteresis margin prevents churn when whole pool is busy");
@@ -554,7 +555,7 @@ async fn session_affinity_cooldown_hysteresis_migration_and_prefix_pull() {
     p2_rt.apply_remote_metrics(RemoteMetrics::default(), clock.mono_now_ms());
     state.refresh_pool_views();
     let s7 = control
-        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[])
+        .select_prefill("kimi", &v1, Some("s-1"), &[1, 2, 3], &[], &[])
         .await
         .unwrap();
     assert_eq!(
@@ -637,7 +638,7 @@ async fn prefix_aware_balances_cache_bonus_against_overload_and_supports_model_o
     );
     state.refresh_pool_views();
     let sel = control
-        .select_prefill("kimi", &v1, None, &prompt, &[])
+        .select_prefill("kimi", &v1, None, &prompt, &[], &[])
         .await
         .unwrap();
     assert_eq!(sel.instance_id, "p1", "prefix cache bonus wins over mild load");
@@ -645,7 +646,7 @@ async fn prefix_aware_balances_cache_bonus_against_overload_and_supports_model_o
 
     // Case 2: Model with P2c override ignores prefix bonus and picks idle p2!
     let sel_p2c = control
-        .select_prefill("kimi-p2c", &v1, None, &prompt, &[])
+        .select_prefill("kimi-p2c", &v1, None, &prompt, &[], &[])
         .await
         .unwrap();
     assert_eq!(sel_p2c.instance_id, "p2", "per-model P2c override ignores prefix cache");
@@ -661,7 +662,7 @@ async fn prefix_aware_balances_cache_bonus_against_overload_and_supports_model_o
     );
     state.refresh_pool_views();
     let sel_hot = control
-        .select_prefill("kimi", &v1, None, &prompt, &[])
+        .select_prefill("kimi", &v1, None, &prompt, &[], &[])
         .await
         .unwrap();
     assert_eq!(sel_hot.instance_id, "p2", "overloaded prefix hit yields to idle peer");
@@ -684,7 +685,7 @@ async fn prefix_aware_balances_cache_bonus_against_overload_and_supports_model_o
     );
     state.refresh_pool_views();
     let sel_suspect = control
-        .select_prefill("kimi", &v1, None, &prompt, &[])
+        .select_prefill("kimi", &v1, None, &prompt, &[], &[])
         .await
         .unwrap();
     assert_eq!(
@@ -843,7 +844,7 @@ async fn resilience_circuit_breaker_half_open_cancel_and_retry_budget() {
     );
 
     // While p1 is Open, selection automatically skips p1 -> p2.
-    let sel = control.select_prefill("kimi", &v1, None, &[], &[]).await.unwrap();
+    let sel = control.select_prefill("kimi", &v1, None, &[], &[], &[]).await.unwrap();
     assert_eq!(sel.instance_id, "p2");
     drop(sel);
 
@@ -851,7 +852,7 @@ async fn resilience_circuit_breaker_half_open_cancel_and_retry_budget() {
     clock.advance_ms(5_000);
     state.refresh_pool_views();
     let probe1 = control
-        .select_prefill("kimi", &v1, None, &[], &["p2".into()])
+        .select_prefill("kimi", &v1, None, &[], &[], &["p2".into()])
         .await
         .unwrap();
     assert_eq!(probe1.instance_id, "p1");
@@ -861,7 +862,7 @@ async fn resilience_circuit_breaker_half_open_cancel_and_retry_budget() {
     );
     // Concurrent request while probe1 in-flight must not claim HalfOpen twice.
     assert!(control
-        .select_prefill("kimi", &v1, None, &[], &["p2".into()])
+        .select_prefill("kimi", &v1, None, &[], &[], &["p2".into()])
         .await
         .is_err());
 
@@ -872,7 +873,7 @@ async fn resilience_circuit_breaker_half_open_cancel_and_retry_budget() {
     );
     drop(probe1);
     let probe2 = control
-        .select_prefill("kimi", &v1, None, &[], &["p2".into()])
+        .select_prefill("kimi", &v1, None, &[], &[], &["p2".into()])
         .await
         .unwrap();
     assert_eq!(probe2.instance_id, "p1");
@@ -959,6 +960,7 @@ impl RequestService for MockInferServer {
                                     export_id,
                                 },
                             )),
+                            cache_usage: None,
                         }))
                         .await;
                 });
@@ -972,6 +974,7 @@ impl RequestService for MockInferServer {
                             completion: Some(wire::request_event::Completion::FinishReason(
                                 wire::FinishReason::FinishEos as i32,
                             )),
+                            cache_usage: None,
                         }))
                         .await;
                 });
@@ -1076,6 +1079,7 @@ async fn full_stack_execution_control_state_pd_failover_e2e() {
                 logical_model: "kimi".into(),
                 explicit_version: None,
                 session_id: Some("sess-e2e".into()),
+                cache_ttl_tier: CacheTtlTier::Ttl5m,
                 input: RequestInput::Chat {
                     messages: vec![ChatMessage {
                         role: "user".into(),
@@ -1088,6 +1092,8 @@ async fn full_stack_execution_control_state_pd_failover_e2e() {
                     tools: vec![],
                     add_generation_prompt: true,
                     thinking: None,
+                    tool_choice: None,
+                    response_format: None,
                 },
                 sampling: SamplingParams {
                     max_new_tokens: 16,
@@ -1202,14 +1208,14 @@ async fn reverse_dp_and_pp_prefix_pull_hints_select_deepest_healthy_kv_holder() 
     let turn1_prompt: Vec<i32> = (1..=300).collect();
     let turn1_emitted: Vec<i32> = (1001..=1300).collect();
     let s1 = control
-        .select_prefill("kimi", &v1, Some("s-multi"), &turn1_prompt, &[])
+        .select_prefill("kimi", &v1, Some("s-multi"), &turn1_prompt, &[], &[])
         .await
         .unwrap();
     assert_eq!(s1.instance_id, "p1");
     assert!(s1.remote_kv_hint.is_none());
     drop(s1);
 
-    control.record_completed_turn(&v1, "d1", &turn1_prompt, &turn1_emitted);
+    control.record_completed_turn(&v1, "d1", &turn1_prompt, &turn1_emitted, &[]);
 
     // Turn 2: [turn1_prompt + turn1_emitted + turn2_user]
     let mut turn2_prompt = Vec::with_capacity(650);
@@ -1220,7 +1226,7 @@ async fn reverse_dp_and_pp_prefix_pull_hints_select_deepest_healthy_kv_holder() 
     // 2a. Session-pinned Turn 2 stays on p1, AND attaches reverse D→P PrefixPull(d1) because
     //     d1 holds 512 matched tokens (> p1's 256)!
     let s2_sess = control
-        .select_prefill("kimi", &v1, Some("s-multi"), &turn2_prompt, &[])
+        .select_prefill("kimi", &v1, Some("s-multi"), &turn2_prompt, &[], &[])
         .await
         .unwrap();
     assert_eq!(s2_sess.instance_id, "p1");
@@ -1249,7 +1255,7 @@ async fn reverse_dp_and_pp_prefix_pull_hints_select_deepest_healthy_kv_holder() 
     state.refresh_pool_views();
 
     let s2_stateless = control
-        .select_prefill("kimi", &v1, None, &turn2_fresh, &[])
+        .select_prefill("kimi", &v1, None, &turn2_fresh, &[], &[])
         .await
         .unwrap();
     assert_eq!(s2_stateless.instance_id, "p2", "overloaded p1 loses to idle p2");
@@ -1279,7 +1285,7 @@ async fn reverse_dp_and_pp_prefix_pull_hints_select_deepest_healthy_kv_holder() 
         .prefixes
         .record_local(&v1, &turn1_alt_prompt, "p1", state.now());
     let s3_pp = control
-        .select_prefill("kimi", &v1, None, &turn1_alt_prompt, &[])
+        .select_prefill("kimi", &v1, None, &turn1_alt_prompt, &[], &[])
         .await
         .unwrap();
     assert_eq!(s3_pp.instance_id, "p2");

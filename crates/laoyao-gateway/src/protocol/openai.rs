@@ -1,7 +1,12 @@
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::protocol::internal::{ChatMessage, GatewayError, TokenId, Usage};
+use crate::protocol::internal::{
+    CacheTtlTier, ChatMessage, ContentPart, GatewayError, ImageSource, MessageContent,
+    ResponseFormat, TokenId, ToolChoice, Usage,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -25,12 +30,43 @@ pub struct StreamOptions {
     pub include_usage: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CacheTtlOption {
+    #[serde(default)]
+    pub ttl: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ImageUrlValue {
+    Url(String),
+    Object {
+        url: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        detail: Option<String>,
+    },
+}
+
+impl ImageUrlValue {
+    fn into_url(self) -> String {
+        match self {
+            Self::Url(u) => u,
+            Self::Object { url, .. } => url,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenAiContentPart {
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<ImageUrlValue>,
+    #[serde(default)]
+    pub image: Option<ImageUrlValue>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,19 +91,66 @@ pub struct OpenAiChatMessage {
     pub tool_calls: Option<Vec<Value>>,
 }
 
+fn parse_image_source(raw: &str) -> Result<ImageSource, GatewayError> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err(GatewayError::InvalidRequest(
+            "image_url must be non-empty".into(),
+        ));
+    }
+    if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, data) = rest.split_once(',').ok_or_else(|| {
+            GatewayError::InvalidRequest("malformed image data URI: missing ',' separator".into())
+        })?;
+        if !meta.to_ascii_lowercase().contains(";base64") {
+            return Err(GatewayError::InvalidRequest(
+                "image data URI must use base64 encoding".into(),
+            ));
+        }
+        let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let bytes = BASE64_STANDARD.decode(&cleaned).map_err(|e| {
+            GatewayError::InvalidRequest(format!("invalid base64 in image data URI: {e}"))
+        })?;
+        if bytes.is_empty() {
+            return Err(GatewayError::InvalidRequest(
+                "decoded image data URI is empty".into(),
+            ));
+        }
+        return Ok(ImageSource::InlineBytes(bytes));
+    }
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Ok(ImageSource::Url(url.to_string()));
+    }
+    Err(GatewayError::InvalidRequest(
+        "image_url must be a base64 data URI or http(s) URL".into(),
+    ))
+}
+
 impl OpenAiChatMessage {
     pub fn into_internal(self) -> Result<ChatMessage, GatewayError> {
         let content = match self.content {
             None => None,
-            Some(OpenAiMessageContent::Text(s)) => Some(s),
+            Some(OpenAiMessageContent::Text(s)) => Some(MessageContent::Text(s)),
             Some(OpenAiMessageContent::Parts(parts)) => {
-                let mut texts = Vec::with_capacity(parts.len());
+                let mut parsed = Vec::with_capacity(parts.len());
+                let mut has_image = false;
                 for part in parts {
                     match part.kind.as_str() {
                         "text" | "input_text" | "output_text" => {
                             if let Some(t) = part.text {
-                                texts.push(t);
+                                parsed.push(ContentPart::Text(t));
                             }
+                        }
+                        "image_url" | "input_image" | "image" => {
+                            let val = part.image_url.or(part.image).ok_or_else(|| {
+                                GatewayError::InvalidRequest(format!(
+                                    "content part '{}' requires image_url or image field",
+                                    part.kind
+                                ))
+                            })?;
+                            let src = parse_image_source(&val.into_url())?;
+                            has_image = true;
+                            parsed.push(ContentPart::Image(src));
                         }
                         other => {
                             return Err(GatewayError::InvalidRequest(format!(
@@ -76,7 +159,21 @@ impl OpenAiChatMessage {
                         }
                     }
                 }
-                (!texts.is_empty()).then(|| texts.join("\n"))
+                if parsed.is_empty() {
+                    None
+                } else if !has_image {
+                    let joined = parsed
+                        .into_iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Text(t) => Some(t),
+                            ContentPart::Image(_) => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Some(MessageContent::Text(joined))
+                } else {
+                    Some(MessageContent::Parts(parsed))
+                }
             }
         };
         Ok(ChatMessage {
@@ -102,6 +199,112 @@ pub struct ChatTemplateKwargs {
     pub enable_thinking: Option<bool>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum LogprobsInput {
+    Bool(bool),
+    Count(u32),
+}
+
+impl LogprobsInput {
+    pub fn into_flags(self, explicit_top: Option<u32>) -> (Option<bool>, Option<u32>) {
+        match self {
+            Self::Bool(b) => (Some(b), explicit_top),
+            Self::Count(n) => (Some(n > 0), explicit_top.or(Some(n))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenAiJsonSchemaSpec {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub schema: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenAiResponseFormat {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub json_schema: Option<OpenAiJsonSchemaSpec>,
+}
+
+impl OpenAiResponseFormat {
+    pub fn into_internal(self) -> Result<ResponseFormat, GatewayError> {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "text" => Ok(ResponseFormat::Text),
+            "json_object" => Ok(ResponseFormat::JsonObject),
+            "json_schema" => {
+                let spec = self.json_schema.ok_or_else(|| {
+                    GatewayError::InvalidRequest(
+                        "response_format type 'json_schema' requires 'json_schema' object".into(),
+                    )
+                })?;
+                let schema = spec.schema.ok_or_else(|| {
+                    GatewayError::InvalidRequest(
+                        "response_format.json_schema requires 'schema' field".into(),
+                    )
+                })?;
+                if !schema.is_object() {
+                    return Err(GatewayError::InvalidRequest(
+                        "response_format.json_schema.schema must be a JSON object".into(),
+                    ));
+                }
+                Ok(ResponseFormat::JsonSchema {
+                    name: spec.name.unwrap_or_default(),
+                    schema,
+                })
+            }
+            other => Err(GatewayError::InvalidRequest(format!(
+                "invalid response_format.type '{other}' (expected 'text', 'json_object', or 'json_schema')"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OpenAiToolChoiceFunction {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum OpenAiToolChoice {
+    Mode(String),
+    Named {
+        #[serde(rename = "type")]
+        kind: String,
+        function: OpenAiToolChoiceFunction,
+    },
+}
+
+impl OpenAiToolChoice {
+    pub fn into_internal(self) -> Result<ToolChoice, GatewayError> {
+        match self {
+            Self::Mode(m) => match m.trim().to_ascii_lowercase().as_str() {
+                "auto" => Ok(ToolChoice::Auto),
+                "none" => Ok(ToolChoice::None),
+                "required" => Ok(ToolChoice::Required),
+                other => Err(GatewayError::InvalidRequest(format!(
+                    "invalid tool_choice '{other}' (expected 'auto', 'none', 'required', or function object)"
+                ))),
+            },
+            Self::Named { kind, function } => {
+                if kind.trim().to_ascii_lowercase() != "function" {
+                    return Err(GatewayError::InvalidRequest(format!(
+                        "invalid tool_choice.type '{kind}' (expected 'function')"
+                    )));
+                }
+                Ok(ToolChoice::Function {
+                    name: function.name,
+                })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct CommonRequestParams {
     #[serde(default)]
@@ -114,6 +317,20 @@ pub struct CommonRequestParams {
     pub top_k: Option<i32>,
     #[serde(default)]
     pub seed: Option<i64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub min_tokens: Option<u64>,
+    #[serde(default)]
+    pub logprobs: Option<LogprobsInput>,
+    #[serde(default)]
+    pub top_logprobs: Option<u32>,
+    #[serde(default)]
+    pub response_format: Option<OpenAiResponseFormat>,
     #[serde(default)]
     pub stop: Option<StopInput>,
     #[serde(default)]
@@ -128,6 +345,30 @@ pub struct CommonRequestParams {
     pub session_id: Option<String>,
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
+    #[serde(default)]
+    pub prompt_cache_options: Option<CacheTtlOption>,
+    #[serde(default)]
+    pub cache_control: Option<CacheTtlOption>,
+}
+
+impl CommonRequestParams {
+    /// Normalize `prompt_cache_options.ttl` / `cache_control.ttl` to `5m` (default) or `1h`.
+    /// Validates any supplied TTL string so invalid values fail fast with HTTP 400.
+    pub fn resolve_cache_ttl_tier(&self) -> Result<CacheTtlTier, GatewayError> {
+        let pco = self
+            .prompt_cache_options
+            .as_ref()
+            .and_then(|o| o.ttl.as_deref())
+            .map(CacheTtlTier::parse_ttl)
+            .transpose()?;
+        let cc = self
+            .cache_control
+            .as_ref()
+            .and_then(|o| o.ttl.as_deref())
+            .map(CacheTtlTier::parse_ttl)
+            .transpose()?;
+        Ok(pco.or(cc).unwrap_or(CacheTtlTier::Ttl5m))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -136,6 +377,8 @@ pub struct ChatCompletionRequest {
     pub messages: Vec<OpenAiChatMessage>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub tool_choice: Option<OpenAiToolChoice>,
     #[serde(default)]
     pub max_completion_tokens: Option<u64>,
     #[serde(default)]
