@@ -13,13 +13,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::execution::pipeline::StartedInference;
 use crate::protocol::internal::{
-    FinishReason, GatewayError, ResponseHeaderMeta, StreamEvent, Usage,
+    FinishReason, GatewayError, ResponseHeaderMeta, StreamEvent, TokenLogprobEntry, Usage,
 };
 use crate::protocol::openai::{
-    ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk, ChatCompletionChoice,
-    ChatCompletionResponse, ChatResponseMessage, CompletionChoice, CompletionResponse,
-    OpenAiErrorResponse, OpenAiFunctionCall, OpenAiFunctionCallDelta, OpenAiToolCall,
-    OpenAiToolCallDelta,
+    ChatChoiceLogprobs, ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk,
+    ChatCompletionChoice, ChatCompletionResponse, ChatResponseMessage, CompletionChoice,
+    CompletionLogprobs, CompletionResponse, OpenAiErrorResponse, OpenAiFunctionCall,
+    OpenAiFunctionCallDelta, OpenAiToolCall, OpenAiToolCallDelta,
 };
 
 pub fn apply_cache_headers(resp: &mut Response, meta: ResponseHeaderMeta) {
@@ -27,6 +27,37 @@ pub fn apply_cache_headers(resp: &mut Response, meta: ResponseHeaderMeta) {
     if let Ok(val) = HeaderValue::from_str(&meta.cache_write_tokens.to_string()) {
         resp.headers_mut().insert(header_name, val);
     }
+}
+
+fn build_completion_logprobs(
+    entries: Vec<TokenLogprobEntry>,
+    offset: &mut usize,
+) -> Option<CompletionLogprobs> {
+    if entries.is_empty() {
+        return None;
+    }
+    let mut tokens = Vec::with_capacity(entries.len());
+    let mut token_logprobs = Vec::with_capacity(entries.len());
+    let mut top_logprobs = Vec::with_capacity(entries.len());
+    let mut text_offset = Vec::with_capacity(entries.len());
+    for entry in entries {
+        text_offset.push(*offset);
+        *offset += entry.token.len();
+        tokens.push(entry.token);
+        token_logprobs.push(entry.logprob);
+        let top_map: BTreeMap<String, f32> = entry
+            .top_logprobs
+            .into_iter()
+            .map(|t| (t.token, t.logprob))
+            .collect();
+        top_logprobs.push(top_map);
+    }
+    Some(CompletionLogprobs {
+        tokens,
+        token_logprobs,
+        top_logprobs,
+        text_offset,
+    })
 }
 
 /// Triggers `CancellationToken` immediately if the HTTP stream or response future
@@ -53,7 +84,7 @@ impl Drop for DisconnectCancelGuard {
 
 enum SseFormat {
     Chat { sent_role: bool },
-    Completion,
+    Completion { text_offset: usize },
 }
 
 enum PendingTail {
@@ -69,6 +100,7 @@ struct OpenAiSseStream {
     include_usage: bool,
     rx: mpsc::Receiver<StreamEvent>,
     format: SseFormat,
+    pending_logprobs: Vec<TokenLogprobEntry>,
     pending_usage: Option<Usage>,
     pending_tail: PendingTail,
     finished: bool,
@@ -108,6 +140,12 @@ impl OpenAiSseStream {
         serde_json::to_string(&chunk).unwrap_or_default()
     }
 
+    fn take_chat_logprobs(&mut self) -> Option<ChatChoiceLogprobs> {
+        (!self.pending_logprobs.is_empty()).then(|| ChatChoiceLogprobs {
+            content: std::mem::take(&mut self.pending_logprobs),
+        })
+    }
+
     fn emit_done(&mut self) -> Poll<Option<Result<Event, Infallible>>> {
         self.finished = true;
         self.guard.disarm();
@@ -128,7 +166,7 @@ impl Stream for OpenAiSseStream {
                 this.pending_tail = PendingTail::Done;
                 let data = match this.format {
                     SseFormat::Chat { .. } => this.chat_chunk(Vec::new(), Some(u)),
-                    SseFormat::Completion => this.completion_chunk(Vec::new(), Some(u)),
+                    SseFormat::Completion { .. } => this.completion_chunk(Vec::new(), Some(u)),
                 };
                 return Poll::Ready(Some(Ok(Event::default().data(data))));
             }
@@ -140,6 +178,9 @@ impl Stream for OpenAiSseStream {
             match this.rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => return this.emit_done(),
+                Poll::Ready(Some(StreamEvent::LogprobsDelta(mut entries))) => {
+                    this.pending_logprobs.append(&mut entries);
+                }
                 Poll::Ready(Some(StreamEvent::Usage { usage, .. })) => {
                     this.pending_usage = Some(usage);
                 }
@@ -151,23 +192,32 @@ impl Stream for OpenAiSseStream {
                 }
                 Poll::Ready(Some(StreamEvent::Finish(reason))) => {
                     let fr = Some(reason.as_openai_str().to_string());
-                    let data = match this.format {
-                        SseFormat::Chat { .. } => this.chat_chunk(
-                            vec![ChatChunkChoice {
-                                index: 0,
-                                delta: ChatChunkDelta::default(),
-                                finish_reason: fr,
-                            }],
-                            None,
-                        ),
-                        SseFormat::Completion => this.completion_chunk(
-                            vec![CompletionChoice {
-                                index: 0,
-                                text: String::new(),
-                                finish_reason: fr,
-                            }],
-                            None,
-                        ),
+                    let data = match &mut this.format {
+                        SseFormat::Chat { .. } => {
+                            let logprobs = this.take_chat_logprobs();
+                            this.chat_chunk(
+                                vec![ChatChunkChoice {
+                                    index: 0,
+                                    delta: ChatChunkDelta::default(),
+                                    logprobs,
+                                    finish_reason: fr,
+                                }],
+                                None,
+                            )
+                        }
+                        SseFormat::Completion { text_offset } => {
+                            let entries = std::mem::take(&mut this.pending_logprobs);
+                            let logprobs = build_completion_logprobs(entries, text_offset);
+                            this.completion_chunk(
+                                vec![CompletionChoice {
+                                    index: 0,
+                                    text: String::new(),
+                                    logprobs,
+                                    finish_reason: fr,
+                                }],
+                                None,
+                            )
+                        }
                     };
                     this.pending_tail = match this
                         .include_usage
@@ -211,22 +261,27 @@ impl Stream for OpenAiSseStream {
                             },
                             _ => continue,
                         };
+                        let logprobs = this.take_chat_logprobs();
                         let data = this.chat_chunk(
                             vec![ChatChunkChoice {
                                 index: 0,
                                 delta,
+                                logprobs,
                                 finish_reason: None,
                             }],
                             None,
                         );
                         return Poll::Ready(Some(Ok(Event::default().data(data))));
                     }
-                    SseFormat::Completion => match ev {
+                    SseFormat::Completion { text_offset } => match ev {
                         StreamEvent::ContentDelta(text) | StreamEvent::ReasoningDelta(text) => {
+                            let entries = std::mem::take(&mut this.pending_logprobs);
+                            let logprobs = build_completion_logprobs(entries, text_offset);
                             let data = this.completion_chunk(
                                 vec![CompletionChoice {
                                     index: 0,
                                     text,
+                                    logprobs,
                                     finish_reason: None,
                                 }],
                                 None,
@@ -257,8 +312,9 @@ pub fn sse_response(
         format: if is_chat {
             SseFormat::Chat { sent_role: false }
         } else {
-            SseFormat::Completion
+            SseFormat::Completion { text_offset: 0 }
         },
+        pending_logprobs: Vec::new(),
         pending_usage: None,
         pending_tail: PendingTail::None,
         finished: false,
@@ -277,6 +333,7 @@ pub async fn collect_chat_response(
 ) -> Result<(ChatCompletionResponse, ResponseHeaderMeta), GatewayError> {
     let (mut reasoning, mut content) = (String::new(), String::new());
     let mut tool_map: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut logprobs_content = Vec::new();
     let (mut usage, mut finish_reason) = (Usage::new(0, 0), FinishReason::Eos);
     let mut header_meta = started.header_meta;
 
@@ -296,6 +353,7 @@ pub async fn collect_chat_response(
                 }
                 entry.2.push_str(&tc.arguments_delta);
             }
+            StreamEvent::LogprobsDelta(mut entries) => logprobs_content.append(&mut entries),
             StreamEvent::Usage {
                 usage: u,
                 header_meta: hm,
@@ -322,6 +380,9 @@ pub async fn collect_chat_response(
             })
             .collect()
     });
+    let logprobs = (!logprobs_content.is_empty()).then_some(ChatChoiceLogprobs {
+        content: logprobs_content,
+    });
 
     Ok((
         ChatCompletionResponse {
@@ -337,6 +398,7 @@ pub async fn collect_chat_response(
                     reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
                     tool_calls,
                 },
+                logprobs,
                 finish_reason: Some(finish_reason.as_openai_str().to_string()),
             }],
             usage,
@@ -350,6 +412,7 @@ pub async fn collect_completion_response(
     mut guard: DisconnectCancelGuard,
 ) -> Result<(CompletionResponse, ResponseHeaderMeta), GatewayError> {
     let mut text = String::new();
+    let mut logprobs_entries = Vec::new();
     let (mut usage, mut finish_reason) = (Usage::new(0, 0), FinishReason::Eos);
     let mut header_meta = started.header_meta;
 
@@ -357,6 +420,7 @@ pub async fn collect_completion_response(
         match ev {
             StreamEvent::ContentDelta(c) | StreamEvent::ReasoningDelta(c) => text.push_str(&c),
             StreamEvent::ToolCallDelta(_) => {}
+            StreamEvent::LogprobsDelta(mut entries) => logprobs_entries.append(&mut entries),
             StreamEvent::Usage {
                 usage: u,
                 header_meta: hm,
@@ -373,6 +437,8 @@ pub async fn collect_completion_response(
     }
 
     guard.disarm();
+    let mut offset = 0usize;
+    let logprobs = build_completion_logprobs(logprobs_entries, &mut offset);
     Ok((
         CompletionResponse {
             id: started.request_id,
@@ -382,6 +448,7 @@ pub async fn collect_completion_response(
             choices: vec![CompletionChoice {
                 index: 0,
                 text,
+                logprobs,
                 finish_reason: Some(finish_reason.as_openai_str().to_string()),
             }],
             usage: Some(usage),

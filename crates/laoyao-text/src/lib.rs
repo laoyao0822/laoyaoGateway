@@ -3,6 +3,7 @@
 //! incremental UTF-8 detokenization, stop sequence matching, and streaming parsers.
 
 pub mod detokenizer;
+pub mod grammar;
 pub mod model_config;
 pub mod parser;
 pub mod stop;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 pub use detokenizer::IncrementalDetokenizer;
+pub use grammar::compile_tool_choice_grammar;
 pub use model_config::{ModelLoadOverrides, ParsedModelConfig, TemplateKind, TokenizerKind};
 pub use parser::{create_stream_parser, ParsedDelta, ParsedToolCallDelta, ParserKind, StreamParser};
 pub use stop::{StopSequenceMatcher, StopStep};
@@ -142,6 +144,20 @@ impl ModelTextAssets {
             &[],
         )?;
         Ok(ids)
+    }
+
+    pub fn compile_tool_choice_grammar(
+        &self,
+        tools: &[serde_json::Value],
+        tool_choice: Option<&TemplateToolChoice>,
+        thinking_override: Option<bool>,
+    ) -> Option<String> {
+        compile_tool_choice_grammar(
+            self.parser_kind,
+            tools,
+            tool_choice,
+            thinking_override.unwrap_or(self.thinking_enabled),
+        )
     }
 
     pub fn encode_chat_with_options(
@@ -706,5 +722,73 @@ mod tests {
         assert!(non_pad.contains("tool_choice=required"));
         assert!(non_pad.contains("type=\"response-format\""));
         assert!(non_pad.contains("response_format=json_schema"));
+    }
+
+    #[test]
+    fn kimi_k3_tool_choice_grammar_compiles_required_and_function_constraints() {
+        let tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": {"type": "string"},
+                            "limit": {"type": "integer"}
+                        },
+                        "required": ["city"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "ping",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }),
+        ];
+
+        assert!(compile_tool_choice_grammar(
+            ParserKind::KimiK3,
+            &tools,
+            Some(&TemplateToolChoice::Auto),
+            true
+        )
+        .is_none());
+        assert!(compile_tool_choice_grammar(
+            ParserKind::KimiK3,
+            &tools,
+            Some(&TemplateToolChoice::None),
+            true
+        )
+        .is_none());
+
+        let req_g = compile_tool_choice_grammar(
+            ParserKind::KimiK3,
+            &tools,
+            Some(&TemplateToolChoice::Required),
+            true,
+        )
+        .expect("required must compile grammar");
+        assert!(req_g.contains("<|close|>think<|sep|>"));
+        assert!(req_g.contains("tool_call ::= call_0 | call_1"));
+        assert!(req_g.contains("tool=\\\"lookup\\\""));
+        assert!(req_g.contains("key=\\\"city\\\" type=\\\"string\\\""));
+        assert!(req_g.contains("key=\\\"limit\\\" type=\\\"number\\\""));
+        assert!(req_g.contains("tool=\\\"ping\\\""));
+
+        let fn_g = compile_tool_choice_grammar(
+            ParserKind::KimiK3,
+            &tools,
+            Some(&TemplateToolChoice::Function("lookup".into())),
+            false,
+        )
+        .expect("named function must compile grammar");
+        assert!(fn_g.contains("<|close|>response<|sep|>"));
+        assert!(fn_g.contains("tool_call ::= call_0\n"));
+        assert!(fn_g.contains("tool=\\\"lookup\\\""));
+        assert!(!fn_g.contains("tool=\\\"ping\\\""));
     }
 }

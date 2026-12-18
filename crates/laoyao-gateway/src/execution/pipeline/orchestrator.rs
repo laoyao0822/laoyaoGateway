@@ -15,12 +15,12 @@ use crate::execution::pipeline::context::RequestContext;
 use crate::execution::pipeline::text_runner::TextRunner;
 use crate::execution::transport::{
     InferClient, InferCompletion, InferError, InferFinishReason, InferSampling, InferStage,
-    InferSubmit,
+    InferSubmit, InferTokenLogprob,
 };
 use crate::protocol::internal::{
     DeploymentMode, FinishReason, GatewayError, InferenceRequest, RemoteKvHint, RequestInput,
-    ResponseHeaderMeta, StreamEvent, TokenId, TokenizeRequest, TokenizeResult, ToolCallDelta,
-    Usage,
+    ResponseHeaderMeta, StreamEvent, TokenId, TokenLogprobEntry, TokenizeRequest, TokenizeResult,
+    ToolCallDelta, TopLogprobEntry, Usage,
 };
 use crate::state::RequestTelemetry;
 
@@ -178,6 +178,7 @@ impl PipelineOrchestrator {
             admitted.assets,
             encoded.token_ids,
             encoded.multimodal_items,
+            encoded.grammar,
             cancel_token.clone(),
         );
 
@@ -314,7 +315,8 @@ impl OutputPipeline {
             emit_deltas(deltas, ctx, env, ready_tx, self.client_write_timeout).await?;
         }
         let tail_parsed = self.parser.finish();
-        emit_deltas(tail_parsed, ctx, env, ready_tx, self.client_write_timeout).await
+        emit_deltas(tail_parsed, ctx, env, ready_tx, self.client_write_timeout).await?;
+        flush_pending_logprobs(ctx, env, ready_tx, self.client_write_timeout).await
     }
 }
 
@@ -328,6 +330,67 @@ fn commit_headers(
     }
 }
 
+fn decode_single_token_text(
+    ctx: &RequestContext,
+    token_id: TokenId,
+) -> Result<(String, Vec<u8>), StepAbort> {
+    let bytes = ctx
+        .assets
+        .text
+        .tokenizer
+        .decode_bytes(&[token_id], false)
+        .map_err(|e| StepAbort::Fatal(GatewayError::Internal(e.to_string())))?;
+    let token = String::from_utf8_lossy(&bytes).into_owned();
+    Ok((token, bytes))
+}
+
+fn append_token_logprobs(
+    ctx: &mut RequestContext,
+    raw: &[InferTokenLogprob],
+) -> Result<(), StepAbort> {
+    ctx.pending_logprobs.reserve(raw.len());
+    for item in raw {
+        let (token, bytes) = decode_single_token_text(ctx, item.token_id)?;
+        let mut top_logprobs = Vec::with_capacity(item.top_logprobs.len());
+        for top in &item.top_logprobs {
+            let (t_str, t_bytes) = decode_single_token_text(ctx, top.token_id)?;
+            top_logprobs.push(TopLogprobEntry {
+                token: t_str,
+                logprob: top.logprob,
+                bytes: t_bytes,
+            });
+        }
+        ctx.pending_logprobs.push(TokenLogprobEntry {
+            token,
+            logprob: item.logprob,
+            bytes,
+            top_logprobs,
+        });
+    }
+    Ok(())
+}
+
+async fn flush_pending_logprobs(
+    ctx: &mut RequestContext,
+    env: &AttemptEnv<'_>,
+    ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
+    client_write_timeout: Duration,
+) -> Result<(), StepAbort> {
+    if ctx.pending_logprobs.is_empty() {
+        return Ok(());
+    }
+    commit_headers(ready_tx, ctx, env);
+    let batch = std::mem::take(&mut ctx.pending_logprobs);
+    if !matches!(
+        tokio::time::timeout(client_write_timeout, env.tx.send(StreamEvent::LogprobsDelta(batch)))
+            .await,
+        Ok(Ok(()))
+    ) {
+        return Err(StepAbort::ClientDisconnected);
+    }
+    Ok(())
+}
+
 async fn emit_deltas(
     deltas: Vec<ParsedDelta>,
     ctx: &mut RequestContext,
@@ -335,6 +398,13 @@ async fn emit_deltas(
     ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
     client_write_timeout: Duration,
 ) -> Result<(), StepAbort> {
+    if !deltas.is_empty() && !ctx.pending_logprobs.is_empty() {
+        if !ctx.first_token_sent {
+            ctx.first_token_sent = true;
+            commit_headers(ready_tx, ctx, env);
+        }
+        flush_pending_logprobs(ctx, env, ready_tx, client_write_timeout).await?;
+    }
     for delta in deltas {
         if !ctx.first_token_sent {
             ctx.first_token_sent = true;
@@ -707,7 +777,7 @@ async fn run_stage(
         eos_token_ids: build_eos_list(ctx, env.req),
         stage,
         remote_kv,
-        sampling: InferSampling::from_params(&env.req.sampling),
+        sampling: InferSampling::from_params(&env.req.sampling, ctx.compiled_grammar.clone()),
         multimodal_items: ctx.multimodal_items.clone(),
         cache_ttl_tier: env.req.cache_ttl_tier,
     };
@@ -770,6 +840,18 @@ async fn run_stage(
                 if let Some(cu) = ev.cache_usage {
                     ctx.record_cache_usage(cu, env.req.cache_ttl_tier);
                 }
+                if !ev.token_logprobs.is_empty() {
+                    if ev.token_logprobs.len() != ev.new_token_ids.len() {
+                        env.control
+                            .report_outcome(id, InstanceOutcome::NonRetryableError);
+                        return Err(StepAbort::Fatal(GatewayError::UpstreamError(format!(
+                            "token_logprobs length ({}) != new_token_ids length ({})",
+                            ev.token_logprobs.len(),
+                            ev.new_token_ids.len()
+                        ))));
+                    }
+                    append_token_logprobs(ctx, &ev.token_logprobs)?;
+                }
                 if output
                     .push_tokens(&ev.new_token_ids, ctx, env, ready_tx)
                     .await?
@@ -777,6 +859,8 @@ async fn run_stage(
                     stream.cancel();
                     let tail = output.parser.finish();
                     emit_deltas(tail, ctx, env, ready_tx, env.config.client_write_timeout).await?;
+                    flush_pending_logprobs(ctx, env, ready_tx, env.config.client_write_timeout)
+                        .await?;
                     env.control.report_outcome(id, InstanceOutcome::Success);
                     return Ok(StageOutcome::Finished(FinishReason::StopSequence));
                 }
@@ -1100,6 +1184,7 @@ mod tests {
                                     cache_write_tokens: 64,
                                     cache_ttl_tier: CacheTtlTier::Ttl1h,
                                 }),
+                                token_logprobs: Vec::new(),
                             }))
                             .await;
                     });
@@ -1111,6 +1196,7 @@ mod tests {
                                 new_token_ids: text_to_tokens("<|open|>response<|sep|>你好"),
                                 completion: None,
                                 cache_usage: None,
+                                token_logprobs: Vec::new(),
                             }))
                             .await;
                         let _ = tx
@@ -1121,6 +1207,7 @@ mod tests {
                                 ),
                                 completion: Some(InferCompletion::Finish(InferFinishReason::Eos)),
                                 cache_usage: None,
+                                token_logprobs: Vec::new(),
                             }))
                             .await;
                     });
@@ -1208,6 +1295,7 @@ mod tests {
                             ),
                             completion: Some(InferCompletion::Finish(InferFinishReason::Eos)),
                             cache_usage: None,
+                            token_logprobs: Vec::new(),
                         }))
                         .await;
                 });
@@ -1265,6 +1353,7 @@ mod tests {
                             ),
                             completion: None,
                             cache_usage: None,
+                            token_logprobs: Vec::new(),
                         }))
                         .await;
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1335,6 +1424,7 @@ mod tests {
                             ),
                             completion: None,
                             cache_usage: None,
+                            token_logprobs: Vec::new(),
                         }))
                         .await;
                     for _ in 0..32 {
@@ -1344,6 +1434,7 @@ mod tests {
                                 new_token_ids: text_to_tokens("chunk "),
                                 completion: None,
                                 cache_usage: None,
+                                token_logprobs: Vec::new(),
                             }))
                             .await
                             .is_err()

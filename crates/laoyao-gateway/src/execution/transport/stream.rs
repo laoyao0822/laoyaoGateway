@@ -39,10 +39,11 @@ pub struct InferSampling {
     pub top_logprobs: Option<u32>,
     pub response_format: Option<ResponseFormat>,
     pub tool_choice: Option<ToolChoice>,
+    pub grammar: Option<String>,
 }
 
 impl InferSampling {
-    pub fn from_params(p: &SamplingParams) -> Option<Self> {
+    pub fn from_params(p: &SamplingParams, grammar: Option<String>) -> Option<Self> {
         let has_any = p.temperature.is_some()
             || p.top_p.is_some()
             || p.top_k.is_some()
@@ -54,7 +55,8 @@ impl InferSampling {
             || p.logprobs.is_some()
             || p.top_logprobs.is_some()
             || p.response_format.is_some()
-            || p.tool_choice.is_some();
+            || p.tool_choice.is_some()
+            || grammar.is_some();
         has_any.then(|| Self {
             temperature: p.temperature,
             top_p: p.top_p,
@@ -68,6 +70,7 @@ impl InferSampling {
             top_logprobs: p.top_logprobs,
             response_format: p.response_format.clone(),
             tool_choice: p.tool_choice.clone(),
+            grammar,
         })
     }
 }
@@ -126,12 +129,26 @@ pub enum InferCompletion {
     HandoffComplete(Option<RemoteKvHint>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct InferTopLogprob {
+    pub token_id: TokenId,
+    pub logprob: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InferTokenLogprob {
+    pub token_id: TokenId,
+    pub logprob: f32,
+    pub top_logprobs: Vec<InferTopLogprob>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct InferEvent {
     pub request_id: String,
     pub new_token_ids: Vec<TokenId>,
     pub completion: Option<InferCompletion>,
     pub cache_usage: Option<CacheUsage>,
+    pub token_logprobs: Vec<InferTokenLogprob>,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -280,10 +297,27 @@ fn decode_wire_event(ev: wire::RequestEvent) -> InferEvent {
         cache_write_tokens: cu.cache_write_tokens,
         cache_ttl_tier: cache_ttl_from_wire(cu.cache_ttl_tier),
     });
+    let token_logprobs = ev
+        .token_logprobs
+        .into_iter()
+        .map(|tl| InferTokenLogprob {
+            token_id: tl.token_id,
+            logprob: tl.logprob,
+            top_logprobs: tl
+                .top_logprobs
+                .into_iter()
+                .map(|top| InferTopLogprob {
+                    token_id: top.token_id,
+                    logprob: top.logprob,
+                })
+                .collect(),
+        })
+        .collect();
     InferEvent {
         request_id: ev.request_id,
         new_token_ids: ev.new_token_ids,
         completion,
         cache_usage,
+        token_logprobs,
     }
 }

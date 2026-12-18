@@ -408,11 +408,27 @@ impl Usage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopLogprobEntry {
+    pub token: String,
+    pub logprob: f32,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprobEntry {
+    pub token: String,
+    pub logprob: f32,
+    pub bytes: Vec<u8>,
+    pub top_logprobs: Vec<TopLogprobEntry>,
+}
+
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
     ReasoningDelta(String),
     ContentDelta(String),
     ToolCallDelta(ToolCallDelta),
+    LogprobsDelta(Vec<TokenLogprobEntry>),
     Usage {
         usage: Usage,
         header_meta: ResponseHeaderMeta,

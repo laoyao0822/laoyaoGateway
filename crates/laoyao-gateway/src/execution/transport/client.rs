@@ -106,6 +106,7 @@ impl InferClient for GrpcInferClient {
                     function_name: name,
                 },
             }),
+            grammar: s.grammar,
         });
         let strip_payload = submit.stage == InferStage::Decode;
         let multimodal_items = submit
@@ -241,6 +242,7 @@ mod tests {
                                 new_token_ids: vec![10, 11],
                                 completion: None,
                                 cache_usage: None,
+                                token_logprobs: Vec::new(),
                             }))
                             .await;
                         let _ = tx
@@ -251,6 +253,7 @@ mod tests {
                                     wire::FinishReason::FinishEos as i32,
                                 )),
                                 cache_usage: None,
+                                token_logprobs: Vec::new(),
                             }))
                             .await;
                     }
@@ -266,6 +269,7 @@ mod tests {
                                     },
                                 )),
                                 cache_usage: None,
+                                token_logprobs: Vec::new(),
                             }))
                             .await;
                     }
@@ -276,6 +280,7 @@ mod tests {
                                 new_token_ids: vec![1],
                                 completion: None,
                                 cache_usage: None,
+                                token_logprobs: Vec::new(),
                             }))
                             .await;
                         while let Some(Ok(cmd)) = inbound.next().await {

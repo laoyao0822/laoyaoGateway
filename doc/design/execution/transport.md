@@ -28,10 +28,10 @@ stateDiagram-v2
 
 | 方向 | 消息类型 | 约定 |
 | --- | --- | --- |
-| Gateway → Infer（首帧） | `SubmitRequest` | 必须作为新开流的首帧，携带 `request_id`、`prompt_token_ids`、`max_new_tokens`、`eos_token_ids`、`entry_stage`（`STAGE_PREFILL` / `STAGE_DECODE`）、可选 `remote_kv`、扩展 `sampling`（含惩罚项、`min_tokens`、`logprobs`/`top_logprobs`、`response_format`、`tool_choice`）、`multimodal_items`（`STAGE_DECODE` 自动剥离 `payload` 仅透传 48B `MultimodalSpan`）以及 `cache_ttl_tier`（`5m` / `1h`） |
+| Gateway → Infer（首帧） | `SubmitRequest` | 必须作为新开流的首帧，携带 `request_id`、`prompt_token_ids`、`max_new_tokens`、`eos_token_ids`、`entry_stage`（`STAGE_PREFILL` / `STAGE_DECODE`）、可选 `remote_kv`、扩展 `sampling`（含惩罚项、整请求总值 `min_tokens`、`logprobs`/`top_logprobs`、`response_format`、`tool_choice` 及由 Gateway 编译的 EBNF `grammar = 13`）、`multimodal_items`（`STAGE_DECODE` 自动剥离 `payload` 仅透传 48B `MultimodalSpan`）以及 `cache_ttl_tier`（`5m` / `1h`） |
 | Gateway → Infer（后续） | `CancelRequest` | 携带同流一致的 `request_id`，至多发送一次 |
-| Infer → Gateway（中间帧） | `RequestEvent` | 携带增量 `new_token_ids` 及可选首包 `cache_usage`，`completion` 为空 |
-| Infer → Gateway（终态帧） | `RequestEvent` | `completion` 为 `finish_reason`（`EOS`/`LENGTH`/`CANCELLED`/`ERROR`）或 `handoff_complete`，并可携带 `cache_usage(cached_tokens, cache_write_tokens, cache_ttl_tier)`，随后服务端正常结束流 |
+| Infer → Gateway（中间帧） | `RequestEvent` | 携带增量 `new_token_ids`、可选首包 `cache_usage` 以及与 `new_token_ids` 严格 1:1 对齐的 `token_logprobs = 6`（`logprobs=true` 时填充），`completion` 为空 |
+| Infer → Gateway（终态帧） | `RequestEvent` | `completion` 为 `finish_reason`（`EOS`/`LENGTH`/`CANCELLED`/`ERROR`）或 `handoff_complete`，并可携带 `cache_usage` 及与该帧 `new_token_ids` 对齐的 `token_logprobs = 6`，随后服务端正常结束流 |
 
 关键不变量：
 - **单流单请求**：双向流不跨请求复用；

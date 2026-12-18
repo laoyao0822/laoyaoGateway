@@ -83,6 +83,33 @@ impl RequestService for RealGrpcMockInfer {
         self.received_submits.lock().unwrap().push(submit.clone());
 
         let req_id = submit.request_id.clone();
+        let want_logprobs = submit
+            .sampling
+            .as_ref()
+            .and_then(|s| s.logprobs)
+            .unwrap_or(false);
+        let top_n = submit
+            .sampling
+            .as_ref()
+            .and_then(|s| s.top_logprobs)
+            .unwrap_or(0) as usize;
+        let make_logprobs = move |toks: &[i32]| -> Vec<wire::TokenLogprob> {
+            if !want_logprobs {
+                return Vec::new();
+            }
+            toks.iter()
+                .map(|&tid| wire::TokenLogprob {
+                    token_id: tid,
+                    logprob: -0.25,
+                    top_logprobs: (0..top_n.min(2))
+                        .map(|rank| wire::TopLogprob {
+                            token_id: tid,
+                            logprob: -0.25 - (rank as f32) * 0.5,
+                        })
+                        .collect(),
+                })
+                .collect()
+        };
         let (tx, rx) = mpsc::channel(16);
         let behavior = self.behavior.clone();
         let cancelled = self.cancelled.clone();
@@ -94,6 +121,7 @@ impl RequestService for RealGrpcMockInfer {
                     first_tokens,
                     cache_usage,
                 } => {
+                    let token_logprobs = make_logprobs(&first_tokens);
                     let _ = tx
                         .send(Ok(wire::RequestEvent {
                             request_id: req_id,
@@ -105,12 +133,14 @@ impl RequestService for RealGrpcMockInfer {
                                 },
                             )),
                             cache_usage,
+                            token_logprobs,
                         }))
                         .await;
                 }
                 MockBackendBehavior::DecodeFinish { chunks } => {
                     let last = chunks.len().saturating_sub(1);
                     for (idx, toks) in chunks.into_iter().enumerate() {
+                        let token_logprobs = make_logprobs(&toks);
                         let completion = if idx == last {
                             Some(wire::request_event::Completion::FinishReason(
                                 wire::FinishReason::FinishEos as i32,
@@ -124,17 +154,20 @@ impl RequestService for RealGrpcMockInfer {
                                 new_token_ids: toks,
                                 completion,
                                 cache_usage: None,
+                                token_logprobs,
                             }))
                             .await;
                     }
                 }
                 MockBackendBehavior::HoldUntilCancelled { first_tokens } => {
+                    let token_logprobs = make_logprobs(&first_tokens);
                     let _ = tx
                         .send(Ok(wire::RequestEvent {
                             request_id: req_id.clone(),
                             new_token_ids: first_tokens,
                             completion: None,
                             cache_usage: None,
+                            token_logprobs,
                         }))
                         .await;
                     loop {
@@ -1283,6 +1316,36 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
     let usage_chunk: Value = serde_json::from_str(sse_frames[sse_frames.len() - 2]).unwrap();
     assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 256);
     assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cache_write_tokens"], 128);
+    // Verify streaming SSE carries choices[0].logprobs.content across P->D handoff.
+    let mut sse_logprob_count = 0usize;
+    let mut saw_top_logprobs = false;
+    for frame in &sse_frames {
+        if *frame == "[DONE]" {
+            continue;
+        }
+        let v: Value = serde_json::from_str(frame).unwrap();
+        if let Some(arr) = v
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c0| c0.get("logprobs"))
+            .and_then(|lp| lp.get("content"))
+            .and_then(Value::as_array)
+        {
+            sse_logprob_count += arr.len();
+            if arr
+                .iter()
+                .any(|e| e["top_logprobs"].as_array().is_some_and(|t| t.len() == 2))
+            {
+                saw_top_logprobs = true;
+            }
+        }
+    }
+    let expected_emitted = usage_chunk["usage"]["completion_tokens"].as_u64().unwrap() as usize;
+    assert_eq!(
+        sse_logprob_count, expected_emitted,
+        "streaming SSE logprobs must align 1:1 across Prefill + Decode tokens"
+    );
+    assert!(saw_top_logprobs);
 
     // Inspect Prefill & Decode gRPC SubmitRequests for P0-1, P0-2, P1-1 wire parity!
     {
@@ -1310,10 +1373,13 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
                 .all(|&t| t == 163_605));
         }
         let sp = ps[0].sampling.as_ref().expect("sampling params forwarded");
+        let dsp = ds[0].sampling.as_ref().expect("decode sampling params forwarded");
         assert_eq!(sp.presence_penalty, Some(0.5));
         assert_eq!(sp.frequency_penalty, Some(-0.25));
         assert_eq!(sp.repetition_penalty, Some(1.1));
+        // P->D min_tokens contract: both Prefill and Decode receive the unmodified full-request total.
         assert_eq!(sp.min_tokens, Some(2));
+        assert_eq!(dsp.min_tokens, Some(2));
         assert_eq!(sp.logprobs, Some(true));
         assert_eq!(sp.top_logprobs, Some(5));
         let rf = sp.response_format.as_ref().expect("response_format forwarded");
@@ -1322,9 +1388,13 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
         let tc = sp.tool_choice.as_ref().expect("tool_choice forwarded");
         assert_eq!(tc.mode, wire::tool_choice::Mode::Function as i32);
         assert_eq!(tc.function_name, "lookup");
+        // Model-aware EBNF grammar compiled for tool_choice=function("lookup") forwarded to both P & D.
+        let gram = sp.grammar.as_deref().expect("tool_choice grammar compiled");
+        assert!(gram.contains("tool=\\\"lookup\\\""));
+        assert_eq!(dsp.grammar.as_deref(), Some(gram));
     }
 
-    // 4. Non-streaming P->D request also sets HTTP header & usage.prompt_tokens_details.
+    // 4. Non-streaming P->D request sets HTTP header, usage.prompt_tokens_details, and choices[0].logprobs.
     let non_stream = app
         .clone()
         .oneshot(
@@ -1334,6 +1404,8 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
                     json!({
                         "model": "kimi-k3.1-pro",
                         "stream": false,
+                        "logprobs": true,
+                        "top_logprobs": 2,
                         "cache_control": {"type": "ephemeral", "ttl": "1h"},
                         "messages": [{"role": "user", "content": "ping"}]
                     })
@@ -1356,6 +1428,15 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
             .unwrap();
     assert_eq!(ns_json["usage"]["prompt_tokens_details"]["cached_tokens"], 256);
     assert_eq!(ns_json["usage"]["prompt_tokens_details"]["cache_write_tokens"], 128);
+    let ns_lps = ns_json["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .expect("non-streaming choices[0].logprobs.content must be populated");
+    assert_eq!(
+        ns_lps.len(),
+        ns_json["usage"]["completion_tokens"].as_u64().unwrap() as usize
+    );
+    assert!(!ns_lps[0]["bytes"].as_array().unwrap().is_empty());
+    assert_eq!(ns_lps[0]["top_logprobs"].as_array().unwrap().len(), 2);
 
     // 5. Streaming pre-first-token backend failure returns real HTTP 502 (NOT 200 SSE)!
     let (fail_addr, _, _, _) = spawn_grpc_mock(MockBackendBehavior::FailUnavailable).await;

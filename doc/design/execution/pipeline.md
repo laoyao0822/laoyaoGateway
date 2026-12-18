@@ -58,8 +58,8 @@ flowchart TD
 对齐 `laoyaoInfer` 协议 [request_service.proto](../../../../laoyaoInfer/csrc/scheduler/request/request_io/server/request_service.proto)：
 
 1. **Prefill 阶段**：以 `(logical_model, variant, session_id, prefix_tokens, excluded)` 向 `control/` 选定 Prefill 实例（持有 `LoadGuard_P`），以 `STAGE_PREFILL` 提交 `request_id`、`prompt_token_ids`、`SamplingParams` 及可选 `RemoteKVHint(MODE_PREFIX_PULL)`。
-2. **首 token、缓存用量与交接完成**：Prefill 阶段先记录 `RequestEvent.cache_usage`（跨交接保留在 `RequestContext` 中），在发出首个用户可见增量或完成交接时触发 `ready_tx` 提交 HTTP 200 响应头（携带 `Msh-Usage-Cache-Write-Tokens-{5m,1h}`）。收到 `handoff_complete(source_address, export_id)` 后关闭 P 流、释放 `LoadGuard_P`，并向 `control/` 上报 P 成功。
-3. **Decode 阶段**：以 `(variant, ctx_len, excluded)` 向 `control/` 在**同一 `ModelVariant`** 内选定健康 Decode 实例（持有 `LoadGuard_D`），使用**相同的 `request_id`** 携带 `RemoteKVHint(MODE_REQUEST_HANDOFF)` 与 `SamplingParams` 提交 `STAGE_DECODE`。
+2. **首 token、缓存用量、Logprobs 与交接完成**：Prefill 阶段先记录 `RequestEvent.cache_usage` 与 `token_logprobs`（均跨交接保留在 `RequestContext` 中，并通过 `laoyao-text` tokenizer 解码 `token` 文本与 UTF-8 `bytes`），在发出首个用户可见增量或完成交接时触发 `ready_tx` 提交 HTTP 200 响应头（携带 `Msh-Usage-Cache-Write-Tokens-{5m,1h}`）。收到 `handoff_complete(source_address, export_id)` 后关闭 P 流、释放 `LoadGuard_P`，并向 `control/` 上报 P 成功。
+3. **Decode 阶段**：以 `(variant, ctx_len, excluded)` 向 `control/` 在**同一 `ModelVariant`** 内选定健康 Decode 实例（持有 `LoadGuard_D`），使用**相同的 `request_id`** 携带 `RemoteKVHint(MODE_REQUEST_HANDOFF)` 与 `SamplingParams`（含原始整请求 `min_tokens` 总值，不减 1，由 Decode 自动计入 Prefill 已产出 token；若 `tool_choice=required/function`，同时携带由 `laoyao-text` 编译的模型原生 EBNF `grammar`）提交 `STAGE_DECODE`。
 4. **持续生成与收尾**：持续消费 D 返回的增量 `new_token_ids`，直至收到 `FinishReason` 后发送 `Usage` 与 `Finish`，所有自动回收凭证随作用域结束归还计数。
 
 > **选 D 时机预留**：默认在收到 P 的 `handoff_complete` 后再选 D（适配 Pull 模式 KV 传输）；若后续 `laoyaoInfer` 采用 Push 模式（P 启动前必须获知目标 D 地址），只需把选 D 步骤提前至提交 P 之前，其余编排逻辑保持不变。

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -5,7 +7,7 @@ use serde_json::Value;
 
 use crate::protocol::internal::{
     CacheTtlTier, ChatMessage, ContentPart, GatewayError, ImageSource, MessageContent,
-    ResponseFormat, TokenId, ToolChoice, Usage,
+    ResponseFormat, TokenId, TokenLogprobEntry, ToolChoice, Usage,
 };
 
 #[derive(Debug, Clone, Deserialize)]
@@ -507,9 +509,16 @@ pub struct ChatResponseMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatChoiceLogprobs {
+    pub content: Vec<TokenLogprobEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionChoice {
     pub index: usize,
     pub message: ChatResponseMessage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<ChatChoiceLogprobs>,
     pub finish_reason: Option<String>,
 }
 
@@ -539,6 +548,8 @@ pub struct ChatChunkDelta {
 pub struct ChatChunkChoice {
     pub index: usize,
     pub delta: ChatChunkDelta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<ChatChoiceLogprobs>,
     pub finish_reason: Option<String>,
 }
 
@@ -554,9 +565,19 @@ pub struct ChatCompletionChunk {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionLogprobs {
+    pub tokens: Vec<String>,
+    pub token_logprobs: Vec<f32>,
+    pub top_logprobs: Vec<BTreeMap<String, f32>>,
+    pub text_offset: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionChoice {
     pub index: usize,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<CompletionLogprobs>,
     pub finish_reason: Option<String>,
 }
 

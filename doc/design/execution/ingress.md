@@ -54,7 +54,8 @@ flowchart LR
 | `ReasoningDelta(text)` | `delta.reasoning_content` | 拼接至 `message.reasoning_content` |
 | `ContentDelta(text)` | `delta.content` | 拼接至 `message.content` |
 | `ToolCallDelta(fragment)` | `delta.tool_calls` 增量片段 | 归并为完整 `message.tool_calls` |
-| `Finish(reason)` | 终态 chunk（含 `finish_reason`） | 填入 `finish_reason` 并返回完整 JSON |
+| `LogprobsDelta(entries)` | 附着到当帧 `choices[0].logprobs.content[]`（`/v1/completions` 为 `choices[0].logprobs.{tokens,token_logprobs,top_logprobs,text_offset}`） | 按序汇总为完整 `choices[0].logprobs` |
+| `Finish(reason)` | 终态 chunk（含 `finish_reason` 与尾部残余 `logprobs`） | 填入 `finish_reason` 并返回完整 JSON |
 | `Usage(prompt, completion, details)` | 若 `stream_options.include_usage=true`，在终态 chunk 之后单发 `choices: []` 的独立 usage chunk（含 `prompt_tokens_details.{cached_tokens,cache_write_tokens}`），再发 `data: [DONE]` | 写入根级 `usage`（含 `prompt_tokens_details`），`prompt_tokens` 始终保持总输入 token 口径 |
 | `Error(err)`（首包后） | 标准无 `event:` 名的 `data: {"error":...}` 后接 `data: [DONE]` | 返回标准错误 JSON |
 

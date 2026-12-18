@@ -74,7 +74,7 @@ message SamplingParams {
   optional float frequency_penalty = 6;
   // > 0.0
   optional float repetition_penalty = 7;
-  // >= 0 且 <= max_new_tokens
+  // >= 0 且 <= max_new_tokens；P->D 场景下 Prefill 与 Decode 均透传原始整请求总值（Decode 自动计入 Prefill handoff_tokens）。
   optional uint64 min_tokens = 8;
   // 是否返回 logprobs
   optional bool logprobs = 9;
@@ -84,6 +84,9 @@ message SamplingParams {
   ResponseFormat response_format = 11;
   // 工具调用约束（auto / none / required / function）
   ToolChoice tool_choice = 12;
+  // 可选 EBNF/GBNF 语法约束（由 Gateway 模型模板层按 tool_choice + tools JSON Schema 编译，
+  // 避免推理引擎重复维护模型特定的 tool-call 控制符语法）。
+  optional string grammar = 13;
 }
 
 message MultimodalItem {
@@ -129,6 +132,18 @@ message HandoffComplete {
   string export_id = 2;
 }
 
+message TopLogprob {
+  int32 token_id = 1;
+  float logprob = 2;
+}
+
+message TokenLogprob {
+  int32 token_id = 1;
+  float logprob = 2;
+  // 仅当 top_logprobs > 0 时填充。
+  repeated TopLogprob top_logprobs = 3;
+}
+
 message RequestEvent {
   string request_id = 1;
   repeated int32 new_token_ids = 2;
@@ -139,4 +154,6 @@ message RequestEvent {
   }
   // 缓存命中与写入用量（可在 Prefill 首包、HandoffComplete 或 Hybrid Finish 事件上报）。
   CacheUsage cache_usage = 5;
+  // 请求 logprobs=true 时与 new_token_ids 严格 1:1 对齐，否则为空。
+  repeated TokenLogprob token_logprobs = 6;
 }

@@ -961,6 +961,7 @@ impl RequestService for MockInferServer {
                                 },
                             )),
                             cache_usage: None,
+                            token_logprobs: Vec::new(),
                         }))
                         .await;
                 });
@@ -975,6 +976,7 @@ impl RequestService for MockInferServer {
                                 wire::FinishReason::FinishEos as i32,
                             )),
                             cache_usage: None,
+                            token_logprobs: Vec::new(),
                         }))
                         .await;
                 });

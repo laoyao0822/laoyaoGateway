@@ -50,6 +50,7 @@ impl Default for TextRunnerConfig {
 pub struct EncodedPrompt {
     pub token_ids: Arc<Vec<TokenId>>,
     pub multimodal_items: Vec<InferMultimodalItem>,
+    pub grammar: Option<String>,
 }
 
 /// Bridges async Tokio I/O tasks to a dedicated bounded CPU thread pool for
@@ -198,6 +199,7 @@ impl TextRunner {
                     .map(|ids| EncodedPrompt {
                         token_ids: Arc::new(ids),
                         multimodal_items: Vec::new(),
+                        grammar: None,
                     })
                     .map_err(|e| GatewayError::InvalidRequest(e.to_string())),
                 RequestInput::Chat {
@@ -228,11 +230,17 @@ impl TextRunner {
                     };
 
                     let tmpl_msgs = build_template_messages(messages, &prepared_images);
+                    let mapped_tc = map_tool_choice(tool_choice);
+                    let grammar = text_assets.compile_tool_choice_grammar(
+                        &tools,
+                        mapped_tc.as_ref(),
+                        thinking,
+                    );
                     let opts = RenderOptions {
                         tools,
                         add_generation_prompt,
                         thinking: thinking.unwrap_or(text_assets.thinking_enabled),
-                        tool_choice: map_tool_choice(tool_choice),
+                        tool_choice: mapped_tc,
                         response_format: map_response_format(response_format),
                     };
                     let (token_ids, mm_encoded) = text_assets
@@ -252,6 +260,7 @@ impl TextRunner {
                     Ok(EncodedPrompt {
                         token_ids: Arc::new(token_ids),
                         multimodal_items,
+                        grammar,
                     })
                 })(),
             };

@@ -7,6 +7,7 @@ use crate::control::ModelAssets;
 use crate::execution::transport::InferMultimodalItem;
 use crate::protocol::internal::{
     generate_request_id, CacheTtlTier, CacheUsage, ModelVariant, ResponseHeaderMeta, TokenId,
+    TokenLogprobEntry,
 };
 use crate::state::MultimodalSpanRef;
 
@@ -20,7 +21,9 @@ pub struct RequestContext {
     pub prompt_token_ids: Arc<Vec<TokenId>>,
     pub multimodal_items: Vec<InferMultimodalItem>,
     pub mm_spans: Vec<MultimodalSpanRef>,
+    pub compiled_grammar: Option<String>,
     pub emitted_token_ids: Vec<TokenId>,
+    pub pending_logprobs: Vec<TokenLogprobEntry>,
     pub cache_usage: Option<CacheUsage>,
     pub first_token_sent: bool,
     pub started_at: Instant,
@@ -37,6 +40,7 @@ impl RequestContext {
         assets: Arc<ModelAssets>,
         prompt_token_ids: Arc<Vec<TokenId>>,
         multimodal_items: Vec<InferMultimodalItem>,
+        compiled_grammar: Option<String>,
         cancel_token: CancellationToken,
     ) -> Self {
         let request_id = generate_request_id(&node_id);
@@ -57,7 +61,9 @@ impl RequestContext {
             prompt_token_ids,
             multimodal_items,
             mm_spans,
+            compiled_grammar,
             emitted_token_ids: Vec::new(),
+            pending_logprobs: Vec::new(),
             cache_usage: None,
             first_token_sent: false,
             started_at: Instant::now(),
@@ -72,6 +78,7 @@ impl RequestContext {
     pub fn rotate_request_id(&mut self) {
         self.request_id = generate_request_id(&self.node_id);
         self.emitted_token_ids.clear();
+        self.pending_logprobs.clear();
         self.cache_usage = None;
         self.saw_tool_call = false;
     }
