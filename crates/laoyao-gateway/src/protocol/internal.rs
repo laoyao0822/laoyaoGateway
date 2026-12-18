@@ -289,6 +289,20 @@ impl SamplingParams {
                 }
             }
         }
+        let structured_json_rf = matches!(
+            self.response_format,
+            Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+        );
+        let mandatory_tool_choice = matches!(
+            self.tool_choice,
+            Some(ToolChoice::Required | ToolChoice::Function { .. })
+        );
+        if structured_json_rf && mandatory_tool_choice {
+            return Err(GatewayError::InvalidRequest(
+                "response_format (json_object/json_schema) cannot be combined with tool_choice=required or tool_choice=function"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 }

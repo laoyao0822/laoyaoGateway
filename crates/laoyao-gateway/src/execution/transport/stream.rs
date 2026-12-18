@@ -40,10 +40,11 @@ pub struct InferSampling {
     pub response_format: Option<ResponseFormat>,
     pub tool_choice: Option<ToolChoice>,
     pub grammar: Option<String>,
+    pub structural_tag: Option<String>,
 }
 
 impl InferSampling {
-    pub fn from_params(p: &SamplingParams, grammar: Option<String>) -> Option<Self> {
+    pub fn from_params(p: &SamplingParams, structural_tag: Option<String>) -> Option<Self> {
         let has_any = p.temperature.is_some()
             || p.top_p.is_some()
             || p.top_k.is_some()
@@ -56,7 +57,7 @@ impl InferSampling {
             || p.top_logprobs.is_some()
             || p.response_format.is_some()
             || p.tool_choice.is_some()
-            || grammar.is_some();
+            || structural_tag.is_some();
         has_any.then(|| Self {
             temperature: p.temperature,
             top_p: p.top_p,
@@ -70,7 +71,8 @@ impl InferSampling {
             top_logprobs: p.top_logprobs,
             response_format: p.response_format.clone(),
             tool_choice: p.tool_choice.clone(),
-            grammar,
+            grammar: None,
+            structural_tag,
         })
     }
 }

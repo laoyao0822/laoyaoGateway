@@ -21,7 +21,7 @@ pub struct RequestContext {
     pub prompt_token_ids: Arc<Vec<TokenId>>,
     pub multimodal_items: Vec<InferMultimodalItem>,
     pub mm_spans: Vec<MultimodalSpanRef>,
-    pub compiled_grammar: Option<String>,
+    pub structural_tag: Option<String>,
     pub emitted_token_ids: Vec<TokenId>,
     pub pending_logprobs: Vec<TokenLogprobEntry>,
     pub cache_usage: Option<CacheUsage>,
@@ -40,7 +40,7 @@ impl RequestContext {
         assets: Arc<ModelAssets>,
         prompt_token_ids: Arc<Vec<TokenId>>,
         multimodal_items: Vec<InferMultimodalItem>,
-        compiled_grammar: Option<String>,
+        structural_tag: Option<String>,
         cancel_token: CancellationToken,
     ) -> Self {
         let request_id = generate_request_id(&node_id);
@@ -61,7 +61,7 @@ impl RequestContext {
             prompt_token_ids,
             multimodal_items,
             mm_spans,
-            compiled_grammar,
+            structural_tag,
             emitted_token_ids: Vec::new(),
             pending_logprobs: Vec::new(),
             cache_usage: None,

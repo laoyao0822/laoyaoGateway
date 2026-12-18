@@ -107,6 +107,7 @@ impl InferClient for GrpcInferClient {
                 },
             }),
             grammar: s.grammar,
+            structural_tag: s.structural_tag,
         });
         let strip_payload = submit.stage == InferStage::Decode;
         let multimodal_items = submit

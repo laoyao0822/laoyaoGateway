@@ -80,13 +80,16 @@ message SamplingParams {
   optional bool logprobs = 9;
   // 返回 top-N 候选 logprobs（0..=20）
   optional uint32 top_logprobs = 10;
-  // 结构化输出约束（text / json_object / json_schema）
+  // 结构化输出约束（纯 JSON 场景 / 非 XTML 模型兜底；引擎约束优先级：structural_tag > grammar > response_format）
   ResponseFormat response_format = 11;
-  // 工具调用约束（auto / none / required / function）
+  // 工具调用约束（元信息透传）
   ToolChoice tool_choice = 12;
-  // 可选 EBNF/GBNF 语法约束（由 Gateway 模型模板层按 tool_choice + tools JSON Schema 编译，
-  // 避免推理引擎重复维护模型特定的 tool-call 控制符语法）。
+  // 可选 EBNF/GBNF 语法约束
   optional string grammar = 13;
+  // 可选 XGrammar StructuralTag JSON（{"type":"structural_tag","format":{...}}），
+  // 由 Gateway 模型模板层统一编译 Kimi XTML 下的 response_format / tool_choice，
+  // 原生支持 any_text + excludes（允许 `<` 仅排除控制符）与内嵌 json_schema 完整编译。
+  optional string structural_tag = 14;
 }
 
 message MultimodalItem {

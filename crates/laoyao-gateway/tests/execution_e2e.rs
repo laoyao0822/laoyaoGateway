@@ -1240,9 +1240,37 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
         .unwrap();
     assert_eq!(over_ctx.status(), StatusCode::BAD_REQUEST);
 
+    // 2b. Conflicting response_format(json_schema) + tool_choice(function) fails fast with 400.
+    let conflict_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+                        "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "answer",
+                                "schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+                            }
+                        },
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::BAD_REQUEST);
+
     // 3. P0-1 + P0-2 + P1-1 combined Disaggregated P->D streaming SSE request:
     //    - 1h TTL + inline base64 PNG + remote HTTP URL PNG
-    //    - extended SamplingParams + response_format(json_schema) + tool_choice(function)
+    //    - extended SamplingParams + response_format(json_schema) wrapped in Kimi K3 StructuralTag
     let inline_png = make_test_png(40, 30, 10, 200, 30, 128);
     let remote_png = make_test_png(56, 28, 220, 40, 80, 255);
     let remote_url = spawn_mock_image_http(remote_png).await;
@@ -1266,8 +1294,6 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
                         "min_tokens": 2,
                         "logprobs": true,
                         "top_logprobs": 5,
-                        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
-                        "tool_choice": {"type": "function", "function": {"name": "lookup"}},
                         "response_format": {
                             "type": "json_schema",
                             "json_schema": {
@@ -1385,16 +1411,27 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
         let rf = sp.response_format.as_ref().expect("response_format forwarded");
         assert_eq!(rf.r#type, wire::response_format::Type::JsonSchema as i32);
         assert_eq!(rf.schema_name, "answer");
-        let tc = sp.tool_choice.as_ref().expect("tool_choice forwarded");
-        assert_eq!(tc.mode, wire::tool_choice::Mode::Function as i32);
-        assert_eq!(tc.function_name, "lookup");
-        // Model-aware EBNF grammar compiled for tool_choice=function("lookup") forwarded to both P & D.
-        let gram = sp.grammar.as_deref().expect("tool_choice grammar compiled");
-        assert!(gram.contains("tool=\\\"lookup\\\""));
-        assert_eq!(dsp.grammar.as_deref(), Some(gram));
+        // XGrammar StructuralTag wraps Kimi K3 think/response XTML around json_schema.
+        let stag_raw = sp
+            .structural_tag
+            .as_deref()
+            .expect("response_format must compile Kimi K3 structural_tag");
+        assert_eq!(dsp.structural_tag.as_deref(), Some(stag_raw));
+        let stag: Value = serde_json::from_str(stag_raw).unwrap();
+        assert_eq!(stag["type"], "structural_tag");
+        assert_eq!(
+            stag["format"]["elements"][0],
+            json!({"type": "any_text", "excludes": ["<|close|>think<|sep|>"]})
+        );
+        assert_eq!(
+            stag["format"]["elements"][1]["value"],
+            "<|close|>think<|sep|><|open|>response<|sep|>"
+        );
+        assert_eq!(stag["format"]["elements"][2]["type"], "json_schema");
     }
 
-    // 4. Non-streaming P->D request sets HTTP header, usage.prompt_tokens_details, and choices[0].logprobs.
+    // 4. Non-streaming P->D request sets HTTP header, usage.prompt_tokens_details,
+    //    choices[0].logprobs, and compiles tool_choice=function into XGrammar StructuralTag.
     let non_stream = app
         .clone()
         .oneshot(
@@ -1407,6 +1444,24 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
                         "logprobs": true,
                         "top_logprobs": 2,
                         "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                        "tools": [{
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "query": {"type": "string"},
+                                        "opts": {
+                                            "type": "object",
+                                            "properties": {"top_k": {"type": "integer"}}
+                                        }
+                                    },
+                                    "required": ["query"]
+                                }
+                            }
+                        }],
+                        "tool_choice": {"type": "function", "function": {"name": "lookup"}},
                         "messages": [{"role": "user", "content": "ping"}]
                     })
                     .to_string(),
@@ -1437,6 +1492,20 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
     );
     assert!(!ns_lps[0]["bytes"].as_array().unwrap().is_empty());
     assert_eq!(ns_lps[0]["top_logprobs"].as_array().unwrap().len(), 2);
+    {
+        let ps = p_submits.lock().unwrap();
+        let sp = ps[1].sampling.as_ref().unwrap();
+        let tc = sp.tool_choice.as_ref().expect("tool_choice forwarded");
+        assert_eq!(tc.mode, wire::tool_choice::Mode::Function as i32);
+        assert_eq!(tc.function_name, "lookup");
+        let stag_raw = sp
+            .structural_tag
+            .as_deref()
+            .expect("tool_choice=function must compile structural_tag");
+        assert!(stag_raw.contains("tool=\\\"lookup\\\""));
+        assert!(stag_raw.contains("\"excludes\":[\"<|close|>\"]"));
+        assert!(stag_raw.contains("\"top_k\""));
+    }
 
     // 5. Streaming pre-first-token backend failure returns real HTTP 502 (NOT 200 SSE)!
     let (fail_addr, _, _, _) = spawn_grpc_mock(MockBackendBehavior::FailUnavailable).await;

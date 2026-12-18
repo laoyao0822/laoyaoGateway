@@ -178,7 +178,7 @@ impl PipelineOrchestrator {
             admitted.assets,
             encoded.token_ids,
             encoded.multimodal_items,
-            encoded.grammar,
+            encoded.structural_tag,
             cancel_token.clone(),
         );
 
@@ -777,7 +777,7 @@ async fn run_stage(
         eos_token_ids: build_eos_list(ctx, env.req),
         stage,
         remote_kv,
-        sampling: InferSampling::from_params(&env.req.sampling, ctx.compiled_grammar.clone()),
+        sampling: InferSampling::from_params(&env.req.sampling, ctx.structural_tag.clone()),
         multimodal_items: ctx.multimodal_items.clone(),
         cache_ttl_tier: env.req.cache_ttl_tier,
     };

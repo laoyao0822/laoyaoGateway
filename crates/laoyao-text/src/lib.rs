@@ -17,7 +17,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 pub use detokenizer::IncrementalDetokenizer;
-pub use grammar::compile_tool_choice_grammar;
+pub use grammar::compile_structural_tag;
 pub use model_config::{ModelLoadOverrides, ParsedModelConfig, TemplateKind, TokenizerKind};
 pub use parser::{create_stream_parser, ParsedDelta, ParsedToolCallDelta, ParserKind, StreamParser};
 pub use stop::{StopSequenceMatcher, StopStep};
@@ -146,16 +146,18 @@ impl ModelTextAssets {
         Ok(ids)
     }
 
-    pub fn compile_tool_choice_grammar(
+    pub fn compile_structural_tag(
         &self,
         tools: &[serde_json::Value],
         tool_choice: Option<&TemplateToolChoice>,
+        response_format: Option<&TemplateResponseFormat>,
         thinking_override: Option<bool>,
     ) -> Option<String> {
-        compile_tool_choice_grammar(
+        compile_structural_tag(
             self.parser_kind,
             tools,
             tool_choice,
+            response_format,
             thinking_override.unwrap_or(self.thinking_enabled),
         )
     }
@@ -725,7 +727,54 @@ mod tests {
     }
 
     #[test]
-    fn kimi_k3_tool_choice_grammar_compiles_required_and_function_constraints() {
+    fn kimi_k3_structural_tag_compiles_response_format_and_tool_choice_with_excludes_and_nested_schema() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"]
+        });
+
+        // 1. response_format=json_schema with thinking=true matches exact Kimi K3 XTML StructuralTag.
+        let rf_think_raw = compile_structural_tag(
+            ParserKind::KimiK3,
+            &[],
+            None,
+            Some(&TemplateResponseFormat::JsonSchema(schema.clone())),
+            true,
+        )
+        .expect("thinking json_schema must produce structural_tag");
+        let rf_think: serde_json::Value = serde_json::from_str(&rf_think_raw).unwrap();
+        assert_eq!(rf_think["type"], "structural_tag");
+        assert_eq!(rf_think["format"]["type"], "sequence");
+        let elems = rf_think["format"]["elements"].as_array().unwrap();
+        assert_eq!(elems.len(), 4);
+        assert_eq!(elems[0], json!({"type": "any_text", "excludes": ["<|close|>think<|sep|>"]}));
+        assert_eq!(elems[1], json!({"type": "const_string", "value": "<|close|>think<|sep|><|open|>response<|sep|>"}));
+        assert_eq!(elems[2], json!({"type": "json_schema", "json_schema": schema}));
+        assert_eq!(elems[3], json!({"type": "const_string", "value": "<|close|>response<|sep|><|close|>message<|sep|>"}));
+
+        // 2. response_format=json_object with thinking=false skips think channel and closes XTML cleanly.
+        let rf_nothink_raw = compile_structural_tag(
+            ParserKind::KimiK3,
+            &[],
+            None,
+            Some(&TemplateResponseFormat::JsonObject),
+            false,
+        )
+        .unwrap();
+        let rf_nothink: serde_json::Value = serde_json::from_str(&rf_nothink_raw).unwrap();
+        let elems2 = rf_nothink["format"]["elements"].as_array().unwrap();
+        assert_eq!(elems2.len(), 2);
+        assert_eq!(elems2[0], json!({"type": "json_schema", "json_schema": {"type": "object"}}));
+        assert_eq!(elems2[1], json!({"type": "const_string", "value": "<|close|>response<|sep|><|close|>message<|sep|>"}));
+
+        // 3. tool_choice=required / function preserves `<` via any_text(excludes: ["<|close|>"])
+        //    and embeds full nested json_schema for object/array tool parameters.
+        let filter_schema = json!({
+            "type": "object",
+            "properties": {"min_score": {"type": "number"}},
+            "required": ["min_score"]
+        });
         let tools = vec![
             json!({
                 "type": "function",
@@ -734,10 +783,11 @@ mod tests {
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "city": {"type": "string"},
+                            "code": {"type": "string"},
+                            "filter": filter_schema,
                             "limit": {"type": "integer"}
                         },
-                        "required": ["city"]
+                        "required": ["code", "filter"]
                     }
                 }
             }),
@@ -750,45 +800,59 @@ mod tests {
             }),
         ];
 
-        assert!(compile_tool_choice_grammar(
+        assert!(compile_structural_tag(
             ParserKind::KimiK3,
             &tools,
             Some(&TemplateToolChoice::Auto),
-            true
-        )
-        .is_none());
-        assert!(compile_tool_choice_grammar(
-            ParserKind::KimiK3,
-            &tools,
-            Some(&TemplateToolChoice::None),
-            true
+            None,
+            true,
         )
         .is_none());
 
-        let req_g = compile_tool_choice_grammar(
+        let req_raw = compile_structural_tag(
             ParserKind::KimiK3,
             &tools,
             Some(&TemplateToolChoice::Required),
+            None,
             true,
         )
-        .expect("required must compile grammar");
-        assert!(req_g.contains("<|close|>think<|sep|>"));
-        assert!(req_g.contains("tool_call ::= call_0 | call_1"));
-        assert!(req_g.contains("tool=\\\"lookup\\\""));
-        assert!(req_g.contains("key=\\\"city\\\" type=\\\"string\\\""));
-        assert!(req_g.contains("key=\\\"limit\\\" type=\\\"number\\\""));
-        assert!(req_g.contains("tool=\\\"ping\\\""));
+        .unwrap();
+        assert!(!req_raw.contains("[^<]"), "must never forbid `<` via [^<]*");
+        assert!(req_raw.contains("\"excludes\":[\"<|close|>\"]"));
+        assert!(req_raw.contains("\"min_score\""));
+        let req_val: serde_json::Value = serde_json::from_str(&req_raw).unwrap();
+        assert_eq!(req_val["type"], "structural_tag");
 
-        let fn_g = compile_tool_choice_grammar(
+        let fn_raw = compile_structural_tag(
             ParserKind::KimiK3,
             &tools,
             Some(&TemplateToolChoice::Function("lookup".into())),
+            None,
             false,
         )
-        .expect("named function must compile grammar");
-        assert!(fn_g.contains("<|close|>response<|sep|>"));
-        assert!(fn_g.contains("tool_call ::= call_0\n"));
-        assert!(fn_g.contains("tool=\\\"lookup\\\""));
-        assert!(!fn_g.contains("tool=\\\"ping\\\""));
+        .unwrap();
+        assert!(fn_raw.contains("tool=\\\"lookup\\\""));
+        assert!(!fn_raw.contains("tool=\\\"ping\\\""));
+
+        // 4. tool_choice=none forbids `<|open|>tools<|sep|>` via excludes while allowing `<`.
+        let none_raw = compile_structural_tag(
+            ParserKind::KimiK3,
+            &tools,
+            Some(&TemplateToolChoice::None),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(none_raw.contains("<|open|>tools<|sep|>"));
+
+        // 5. Non-XTML Plain models return None so engine falls back to bare ResponseFormat.
+        assert!(compile_structural_tag(
+            ParserKind::Plain,
+            &tools,
+            None,
+            Some(&TemplateResponseFormat::JsonObject),
+            false,
+        )
+        .is_none());
     }
 }
