@@ -138,14 +138,8 @@ impl PrefillStrategy for CompositePrefillStrategy {
                 );
             }
         }
-        if !checkpoints.is_empty() {
-            env.state.affinity.prefixes.record_checkpoints(
-                ctx.variant,
-                &checkpoints,
-                &selected.instance_id,
-                ctx.now,
-            );
-        }
+        // Prefix checkpoints are recorded via `record_completed_turn` only after Prefill succeeds,
+        // preventing failed attempts from self-poisoning PrefixPull hints on retry.
 
         Ok(selected)
     }

@@ -29,6 +29,13 @@ impl Default for MediaFetchConfig {
     }
 }
 
+/// Pre-decoded image payload passed into the Rayon CPU pool so base64 decoding never
+/// blocks Tokio async worker threads.
+pub enum RawImageInput {
+    Bytes(Vec<u8>),
+    Base64(String),
+}
+
 /// Concurrency- and memory-bounded fetcher for OpenAI `image_url` inputs (inline base64 + HTTP(S) URLs).
 pub struct MediaFetcher {
     client: reqwest::Client,
@@ -37,6 +44,10 @@ pub struct MediaFetcher {
 }
 
 impl MediaFetcher {
+    pub fn max_image_bytes(&self) -> usize {
+        self.config.max_image_bytes
+    }
+
     pub fn new(config: MediaFetchConfig) -> Result<Self, GatewayError> {
         let client = reqwest::Client::builder()
             .timeout(config.fetch_timeout)
@@ -56,7 +67,7 @@ impl MediaFetcher {
         &self,
         sources: Vec<ImageSource>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<Vec<u8>>, GatewayError> {
+    ) -> Result<Vec<RawImageInput>, GatewayError> {
         if sources.is_empty() {
             return Ok(Vec::new());
         }
@@ -69,14 +80,17 @@ impl MediaFetcher {
         }
 
         let total_bytes = Arc::new(AtomicUsize::new(0));
-        let mut results: Vec<Option<Vec<u8>>> = vec![None; sources.len()];
+        let mut results: Vec<Option<RawImageInput>> = (0..sources.len()).map(|_| None).collect();
         let mut remote_tasks = Vec::new();
 
         for (idx, src) in sources.into_iter().enumerate() {
             match src {
-                ImageSource::InlineBytes(bytes) => {
-                    self.reserve_bytes(bytes.len(), &total_bytes)?;
-                    results[idx] = Some(bytes);
+                ImageSource::InlineBase64(b64) => {
+                    // Upper-bound raw byte estimate (`ceil(len * 3 / 4)`) rejects oversized inline
+                    // payloads before spawning CPU base64 decoding work.
+                    let est_bytes = (b64.len() / 4).saturating_mul(3).saturating_add(3);
+                    self.reserve_bytes(est_bytes, &total_bytes)?;
+                    results[idx] = Some(RawImageInput::Base64(b64));
                 }
                 ImageSource::Url(url) => remote_tasks.push((idx, url)),
             }
@@ -96,7 +110,7 @@ impl MediaFetcher {
                 .try_collect()
                 .await?;
             for (idx, bytes) in fetched {
-                results[idx] = Some(bytes);
+                results[idx] = Some(RawImageInput::Bytes(bytes));
             }
         }
 

@@ -32,6 +32,9 @@ impl Default for SyncConfig {
 pub struct PeerCursor {
     pub boot_epoch: u64,
     pub last_seen_seq: u64,
+    /// Highest sequence applied out-of-order while a gap catch-up is in flight, so completing
+    /// `PullSnapshot` advances directly past concurrently-arrived batches instead of looping.
+    pub highest_seen_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,12 +147,24 @@ impl SyncHub {
                 None => {
                     cursors.insert(
                         batch.origin_node_id.clone(),
-                        PeerCursor { boot_epoch: batch.boot_epoch, last_seen_seq: batch.seq },
+                        PeerCursor {
+                            boot_epoch: batch.boot_epoch,
+                            last_seen_seq: batch.seq,
+                            highest_seen_seq: batch.seq,
+                        },
                     );
                     (IngestOutcome::Applied { acked_seq: batch.seq, peer_restarted: false }, true)
                 }
-                Some(cur) if cur.boot_epoch != batch.boot_epoch => {
-                    *cur = PeerCursor { boot_epoch: batch.boot_epoch, last_seen_seq: batch.seq };
+                Some(cur) if batch.boot_epoch < cur.boot_epoch => (
+                    IngestOutcome::IgnoredSelfOrDuplicate { last_seen_seq: cur.last_seen_seq },
+                    false,
+                ),
+                Some(cur) if batch.boot_epoch > cur.boot_epoch => {
+                    *cur = PeerCursor {
+                        boot_epoch: batch.boot_epoch,
+                        last_seen_seq: batch.seq,
+                        highest_seen_seq: batch.seq,
+                    };
                     (IngestOutcome::Applied { acked_seq: batch.seq, peer_restarted: true }, true)
                 }
                 Some(cur) if batch.seq <= cur.last_seen_seq => (
@@ -158,10 +173,13 @@ impl SyncHub {
                 ),
                 Some(cur) if batch.seq == cur.last_seen_seq + 1 => {
                     cur.last_seen_seq = batch.seq;
+                    cur.highest_seen_seq = cur.highest_seen_seq.max(batch.seq);
                     (IngestOutcome::Applied { acked_seq: batch.seq, peer_restarted: false }, true)
                 }
                 Some(cur) => {
-                    // Apply idempotently via LWW, keeping cursor at pre-gap watermark until replay heals.
+                    // Apply idempotently via LWW, keeping `last_seen_seq` at pre-gap watermark until
+                    // replay heals, while recording `highest_seen_seq` for PullSnapshot catch-up.
+                    cur.highest_seen_seq = cur.highest_seen_seq.max(batch.seq);
                     (
                         IngestOutcome::GapDetected {
                             acked_seq: batch.seq,
@@ -190,7 +208,8 @@ impl SyncHub {
         outcome
     }
 
-    /// Advance a peer's cursor after out-of-band snapshot recovery so healed gaps stop re-triggering.
+    /// Advance a peer's cursor after out-of-band snapshot/delta recovery so healed gaps stop
+    /// re-triggering. Never rolls back to an older `boot_epoch` or behind concurrently-applied seqs.
     pub fn advance_peer_cursor(&self, origin_node_id: &str, boot_epoch: u64, seq: u64) {
         if origin_node_id == self.node_id {
             return;
@@ -198,14 +217,18 @@ impl SyncHub {
         let mut cursors = self.peer_cursors.write().unwrap();
         match cursors.get_mut(origin_node_id) {
             Some(cur) if cur.boot_epoch == boot_epoch => {
-                cur.last_seen_seq = cur.last_seen_seq.max(seq);
+                let target = cur.last_seen_seq.max(seq).max(cur.highest_seen_seq);
+                cur.last_seen_seq = target;
+                cur.highest_seen_seq = target;
             }
+            Some(cur) if cur.boot_epoch > boot_epoch => {}
             _ => {
                 cursors.insert(
                     origin_node_id.to_string(),
                     PeerCursor {
                         boot_epoch,
                         last_seen_seq: seq,
+                        highest_seen_seq: seq,
                     },
                 );
             }

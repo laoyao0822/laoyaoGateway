@@ -157,11 +157,12 @@ impl SessionAffinityPlanner {
             .sampler
             .sample_candidates(&q, self.cfg.migration_sample_size, env.scorer);
 
-        // Attach MODE_PREFIX_PULL only when source P1 explicitly publishes a transfer_addr.
+        // Attach MODE_PREFIX_PULL only when source P1 is healthy and publishes a non-empty transfer_addr.
         let pull_hint = p1_entry
             .transfer_addr
-            .as_ref()
-            .map(|addr| RemoteKvHint::prefix_pull(addr.clone()));
+            .as_deref()
+            .filter(|addr| !addr.is_empty() && p1_entry.runtime.is_transfer_source_healthy())
+            .map(RemoteKvHint::prefix_pull);
 
         for cand in candidates {
             // Never migrate a healthy session onto a recovering HalfOpen/expired-Open node.

@@ -80,6 +80,7 @@ impl RequestContext {
         self.emitted_token_ids.clear();
         self.pending_logprobs.clear();
         self.cache_usage = None;
+        self.first_token_at = None;
         self.saw_tool_call = false;
     }
 

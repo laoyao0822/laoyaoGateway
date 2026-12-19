@@ -77,7 +77,7 @@ impl ChannelPool {
                 .connect_timeout(self.config.connect_timeout)
                 .http2_keep_alive_interval(self.config.keep_alive_interval)
                 .keep_alive_timeout(self.config.keep_alive_timeout)
-                .keep_alive_while_idle(true)
+                .keep_alive_while_idle(false)
                 .tcp_nodelay(true);
 
             let channel = endpoint

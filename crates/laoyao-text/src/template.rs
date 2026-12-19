@@ -413,6 +413,25 @@ impl ChatTemplateEngine for KimiK3Template {
     }
 }
 
+fn reject_unsupported_images(
+    messages: &[TemplateMessage],
+    template_name: &str,
+) -> Result<(), TextError> {
+    for msg in messages {
+        if let Some(TemplateContent::Parts(parts)) = &msg.content {
+            if parts
+                .iter()
+                .any(|p| matches!(p, TemplateContentPart::Image { .. }))
+            {
+                return Err(TextError::Template(format!(
+                    "{template_name} does not support multimodal image inputs"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// HuggingFace Jinja2 chat template renderer backed by `minijinja`.
 pub struct MiniJinjaTemplate {
     env: minijinja::Environment<'static>,
@@ -427,6 +446,13 @@ impl MiniJinjaTemplate {
         eos_token: Option<String>,
     ) -> Result<Self, TextError> {
         let mut env = minijinja::Environment::new();
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_function("raise_exception", |msg: String| -> Result<String, minijinja::Error> {
+            Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                msg,
+            ))
+        });
         env.add_template_owned("chat", template_source)
             .map_err(|e| TextError::Template(format!("invalid jinja template: {e}")))?;
         Ok(Self {
@@ -443,6 +469,7 @@ impl ChatTemplateEngine for MiniJinjaTemplate {
         messages: &[TemplateMessage],
         opts: &RenderOptions,
     ) -> Result<Vec<EncodeSegment>, TextError> {
+        reject_unsupported_images(messages, "MiniJinjaTemplate")?;
         let tmpl = self
             .env
             .get_template("chat")
@@ -471,6 +498,7 @@ impl ChatTemplateEngine for PlainChatTemplate {
         messages: &[TemplateMessage],
         opts: &RenderOptions,
     ) -> Result<Vec<EncodeSegment>, TextError> {
+        reject_unsupported_images(messages, "PlainChatTemplate")?;
         let mut s = String::new();
         for msg in messages {
             s.push_str(&msg.role);

@@ -53,7 +53,12 @@ pub async fn spawn_peer_sync_server(
     let bound_addr = listener
         .local_addr()
         .map_err(|e| format!("peer_sync local_addr failed: {e}"))?;
-    let svc = PeerSyncServerImpl::new(state, cfg.snapshot_chunk_size, cfg.connect_timeout);
+    let svc = PeerSyncServerImpl::new(
+        state,
+        cfg.snapshot_chunk_size,
+        cfg.connect_timeout,
+        cancel.clone(),
+    );
 
     let handle = tokio::spawn(async move {
         let res = tonic::transport::Server::builder()

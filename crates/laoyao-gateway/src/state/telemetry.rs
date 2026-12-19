@@ -131,6 +131,8 @@ impl Default for RequestTelemetry {
     }
 }
 
+const MAX_TELEMETRY_SERIES: usize = 256;
+
 impl RequestTelemetry {
     pub fn new() -> Self {
         Self {
@@ -146,10 +148,20 @@ impl RequestTelemetry {
         if let Some(entry) = self.models.read().unwrap().get(&key) {
             return entry.clone();
         }
-        self.models
-            .write()
-            .unwrap()
-            .entry(key)
+        let mut guard = self.models.write().unwrap();
+        if let Some(entry) = guard.get(&key) {
+            return entry.clone();
+        }
+        let bounded_key = if guard.len() >= MAX_TELEMETRY_SERIES {
+            ModelKey {
+                model: "_other".to_string(),
+                version: "_other".to_string(),
+            }
+        } else {
+            key
+        };
+        guard
+            .entry(bounded_key)
             .or_insert_with(|| Arc::new(ModelTelemetry::new()))
             .clone()
     }

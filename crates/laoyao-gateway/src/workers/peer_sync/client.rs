@@ -298,6 +298,7 @@ async fn run_peer_pusher(
             }
         };
         let mut ack_stream = resp.into_inner();
+        let stream_started = tokio::time::Instant::now();
 
         loop {
             tokio::select! {
@@ -313,13 +314,28 @@ async fn run_peer_pusher(
                 },
                 maybe_batch = rx.recv() => match maybe_batch {
                     Some(batch) => {
-                        if out_tx.send(batch_to_wire(&batch)).await.is_err() {
-                            break;
+                        match out_tx.try_send(batch_to_wire(&batch)) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                tracing::warn!(peer = %peer_id, %addr, "peer outbound channel saturated; resetting stream");
+                                while rx.try_recv().is_ok() {}
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
                         }
                     }
                     None => return,
                 }
             }
         }
+
+        if stream_started.elapsed() >= Duration::from_secs(5) {
+            backoff_ms = 200;
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+        }
+        backoff_ms = (backoff_ms * 2).min(2_000);
     }
 }

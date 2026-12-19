@@ -35,6 +35,10 @@ impl StopSequenceMatcher {
         self.stopped
     }
 
+    pub fn has_stops(&self) -> bool {
+        !self.stops.is_empty()
+    }
+
     pub fn push(&mut self, chunk: &str) -> StopStep {
         if self.stopped {
             return StopStep {

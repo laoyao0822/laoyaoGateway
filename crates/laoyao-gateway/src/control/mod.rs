@@ -98,7 +98,10 @@ pub struct SelectedInstance {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceOutcome {
     Success,
+    /// Upstream/transport error eligible for retry (updates circuit AND consumes retry budget).
     RetryableError,
+    /// Upstream/transport error when request cannot retry (updates circuit WITHOUT consuming retry budget).
+    UpstreamFailureNoRetry,
     NonRetryableError,
     Cancelled,
 }
@@ -280,7 +283,7 @@ impl ControlPlane for GatewayControlPlane {
         mm_spans: &[MultimodalSpanRef],
     ) {
         let total = prompt_tokens.len().saturating_add(emitted_tokens.len());
-        if emitted_tokens.is_empty() || total < self.min_prefix_tokens {
+        if total < self.min_prefix_tokens {
             return;
         }
         let mut full_tokens = Vec::with_capacity(total);

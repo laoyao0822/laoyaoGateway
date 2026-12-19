@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -109,16 +107,14 @@ fn parse_image_source(raw: &str) -> Result<ImageSource, GatewayError> {
                 "image data URI must use base64 encoding".into(),
             ));
         }
-        let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        let bytes = BASE64_STANDARD.decode(&cleaned).map_err(|e| {
-            GatewayError::InvalidRequest(format!("invalid base64 in image data URI: {e}"))
-        })?;
-        if bytes.is_empty() {
+        let data = data.trim();
+        if data.is_empty() {
             return Err(GatewayError::InvalidRequest(
-                "decoded image data URI is empty".into(),
+                "image data URI base64 payload is empty".into(),
             ));
         }
-        return Ok(ImageSource::InlineBytes(bytes));
+        // Defer CPU-heavy base64 decoding to the Rayon text/vision pool instead of blocking Tokio.
+        return Ok(ImageSource::InlineBase64(data.to_string()));
     }
     if url.starts_with("http://") || url.starts_with("https://") {
         return Ok(ImageSource::Url(url.to_string()));
@@ -212,7 +208,8 @@ impl LogprobsInput {
     pub fn into_flags(self, explicit_top: Option<u32>) -> (Option<bool>, Option<u32>) {
         match self {
             Self::Bool(b) => (Some(b), explicit_top),
-            Self::Count(n) => (Some(n > 0), explicit_top.or(Some(n))),
+            // In OpenAI `/v1/completions`, `logprobs: 0` enables chosen-token logprobs with 0 alternatives.
+            Self::Count(n) => (Some(true), explicit_top.or(Some(n))),
         }
     }
 }
@@ -415,9 +412,14 @@ impl ChatCompletionRequest {
         }
         if let Some(ref effort) = self.reasoning_effort {
             let e = effort.trim().to_ascii_lowercase();
-            if !e.is_empty() {
-                return Ok(Some(e != "none"));
-            }
+            return match e.as_str() {
+                "" => Ok(None),
+                "none" => Ok(Some(false)),
+                "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => Ok(Some(true)),
+                other => Err(GatewayError::InvalidRequest(format!(
+                    "invalid reasoning_effort '{other}' (expected 'none', 'minimal', 'low', 'medium', 'high', or 'max')"
+                ))),
+            };
         }
         Ok(None)
     }

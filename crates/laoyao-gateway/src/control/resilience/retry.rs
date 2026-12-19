@@ -108,7 +108,9 @@ impl RetryPolicy {
                     RetryDecision::Stop
                 }
             }
-            InstanceOutcome::NonRetryableError | InstanceOutcome::Cancelled => RetryDecision::Stop,
+            InstanceOutcome::UpstreamFailureNoRetry
+            | InstanceOutcome::NonRetryableError
+            | InstanceOutcome::Cancelled => RetryDecision::Stop,
         }
     }
 }

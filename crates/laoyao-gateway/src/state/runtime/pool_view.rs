@@ -44,23 +44,24 @@ pub struct PoolLoadView {
     pub open_circuit_count: usize,
 }
 
-pub fn default_load_score(view: &InstanceLoadView) -> u64 {
+pub fn default_load_score(view: &InstanceLoadView, weight: u32) -> u64 {
     let base = (view.effective_reqs as u64) * 100
         + (view.kv_cache_usage_bps as u64) / 10
-        + (view.dram_usage_bps as u64) / 40
+        + ((view.dram_usage_bps as u64) * 3) / 100
         + (view.effective_tokens / 1024)
         + (view.ema_step_latency_us / 1_000);
-    if view.metrics_stale {
+    let penalized = if view.metrics_stale {
         base.saturating_add(500)
     } else {
         base
-    }
+    };
+    penalized.saturating_mul(100) / (weight.max(1) as u64)
 }
 
 impl PoolLoadView {
     pub fn build<'a>(
         snapshot_revision: u64,
-        runtimes: impl IntoIterator<Item = &'a InstanceRuntime>,
+        entries: impl IntoIterator<Item = (&'a InstanceRuntime, u32)>,
         now_mono_ms: u64,
         thresholds: &PoolThresholds,
     ) -> Self {
@@ -70,7 +71,7 @@ impl PoolLoadView {
         let mut healthy_count = 0;
         let mut open_circuit_count = 0;
 
-        for (idx, rt) in runtimes.into_iter().enumerate() {
+        for (idx, (rt, weight)) in entries.into_iter().enumerate() {
             let view = rt.load_view(now_mono_ms, thresholds.metrics_stale_ms);
             if view.circuit_open_blocking {
                 open_circuit_count += 1;
@@ -85,7 +86,7 @@ impl PoolLoadView {
                 continue;
             }
             healthy_count += 1;
-            scores.push(default_load_score(&view));
+            scores.push(default_load_score(&view, weight));
 
             let overloaded = view.kv_cache_usage_bps >= thresholds.kv_high_water_bps
                 || view.effective_reqs >= thresholds.max_preferred_reqs;

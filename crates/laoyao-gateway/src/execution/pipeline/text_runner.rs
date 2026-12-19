@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use laoyao_text::{
     preprocess_kimi_k3_image, ModelTextAssets, PreparedImage, RenderOptions, TemplateContent,
     TemplateContentPart, TemplateMessage, TemplateResponseFormat, TemplateToolChoice,
@@ -10,7 +13,7 @@ use tokio::sync::{oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::control::ModelAssets;
-use crate::execution::pipeline::media::{MediaFetchConfig, MediaFetcher};
+use crate::execution::pipeline::media::{MediaFetchConfig, MediaFetcher, RawImageInput};
 use crate::execution::transport::InferMultimodalItem;
 use crate::protocol::internal::{
     ChatMessage, ContentPart, GatewayError, ImageSource, MessageContent, RequestInput,
@@ -60,6 +63,41 @@ pub struct TextRunner {
     pool: Arc<rayon::ThreadPool>,
     queue_limit: Arc<Semaphore>,
     media_fetcher: MediaFetcher,
+}
+
+fn decode_raw_image(
+    raw: &RawImageInput,
+    max_image_bytes: usize,
+) -> Result<Cow<'_, [u8]>, GatewayError> {
+    match raw {
+        RawImageInput::Bytes(b) => Ok(Cow::Borrowed(b.as_slice())),
+        RawImageInput::Base64(data) => {
+            let bytes = if data.bytes().any(|b| b.is_ascii_whitespace()) {
+                let cleaned: Vec<u8> = data
+                    .bytes()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .collect();
+                BASE64_STANDARD.decode(&cleaned)
+            } else {
+                BASE64_STANDARD.decode(data.as_bytes())
+            }
+            .map_err(|e| {
+                GatewayError::InvalidRequest(format!("invalid base64 in image data URI: {e}"))
+            })?;
+            if bytes.is_empty() {
+                return Err(GatewayError::InvalidRequest(
+                    "decoded image data URI is empty".into(),
+                ));
+            }
+            if bytes.len() > max_image_bytes {
+                return Err(GatewayError::InvalidRequest(format!(
+                    "image payload ({} bytes) exceeds max_image_bytes ({max_image_bytes})",
+                    bytes.len()
+                )));
+            }
+            Ok(Cow::Owned(bytes))
+        }
+    }
 }
 
 fn collect_image_sources(messages: &[ChatMessage]) -> Vec<ImageSource> {
@@ -181,7 +219,7 @@ impl TextRunner {
             RequestInput::Prompt(_) => Vec::new(),
         };
 
-        let _queue_permit = self
+        let queue_permit = self
             .queue_limit
             .clone()
             .try_acquire_owned()
@@ -189,9 +227,18 @@ impl TextRunner {
 
         let text_assets: Arc<ModelTextAssets> = assets.text.clone();
         let pool = self.pool.clone();
+        let max_image_bytes = self.media_fetcher.max_image_bytes();
+        let cancel_job = cancel.clone();
         let (tx, rx) = oneshot::channel();
 
+        // Hold `queue_permit` inside the Rayon closure so early client disconnect cannot
+        // release backpressure while heavy image/tokenizer CPU work is still running.
         self.pool.spawn(move || {
+            let _queue_permit = queue_permit;
+            if cancel_job.is_cancelled() {
+                let _ = tx.send(Err(GatewayError::Cancelled));
+                return;
+            }
             let result = match input {
                 RequestInput::Prompt(prompt) => text_assets
                     .tokenizer
@@ -219,14 +266,20 @@ impl TextRunner {
                                 text_assets.model_type
                             ))
                         })?;
-                        // Parallelize image decoding + NaViT resize + patchify across the CPU pool.
+                        // Parallelize base64/image decoding + NaViT resize + patchify across the CPU pool.
                         pool.install(|| {
                             raw_images
                                 .par_iter()
-                                .map(|raw| preprocess_kimi_k3_image(raw, vision_cfg))
+                                .map(|raw| {
+                                    if cancel_job.is_cancelled() {
+                                        return Err(GatewayError::Cancelled);
+                                    }
+                                    let bytes = decode_raw_image(raw, max_image_bytes)?;
+                                    preprocess_kimi_k3_image(&bytes, vision_cfg)
+                                        .map_err(|e| GatewayError::InvalidRequest(e.to_string()))
+                                })
                                 .collect::<Result<Vec<_>, _>>()
-                        })
-                        .map_err(|e| GatewayError::InvalidRequest(e.to_string()))?
+                        })?
                     };
 
                     let tmpl_msgs = build_template_messages(messages, &prepared_images);
@@ -269,7 +322,10 @@ impl TextRunner {
             let _ = tx.send(result);
         });
 
-        rx.await
-            .map_err(|_| GatewayError::Internal("text CPU worker dropped result".into()))?
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(GatewayError::Cancelled),
+            res = rx => res.map_err(|_| GatewayError::Internal("text CPU worker dropped result".into()))?,
+        }
     }
 }

@@ -18,7 +18,10 @@ pub fn resolve_prefix_pull_hint(
     let local_depth = matched.get(selected_id).copied().unwrap_or(0);
     let mut best: Option<(&str, &str, usize)> = None;
     for (inst_id, &depth) in matched {
-        if inst_id == selected_id || depth <= local_depth {
+        if inst_id == selected_id
+            || depth <= local_depth
+            || is_excluded(inst_id, ctx.excluded, None)
+        {
             continue;
         }
         if let Some((best_id, _, best_depth)) = best {
@@ -233,15 +236,8 @@ impl PrefillStrategy for PrefixAwareStrategy {
         } else {
             Vec::new()
         };
-        let selected = self.select_with_checkpoints(ctx, env, &checkpoints)?;
-        if !checkpoints.is_empty() {
-            env.state.affinity.prefixes.record_checkpoints(
-                ctx.variant,
-                &checkpoints,
-                &selected.instance_id,
-                ctx.now,
-            );
-        }
-        Ok(selected)
+        // Do not speculatively write prefix checkpoints before Prefill succeeds;
+        // `ControlPlane::record_completed_turn` records KV ownership after Prefill/Decode completes.
+        self.select_with_checkpoints(ctx, env, &checkpoints)
     }
 }

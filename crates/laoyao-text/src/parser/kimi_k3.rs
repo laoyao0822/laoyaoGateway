@@ -12,13 +12,12 @@ pub const MESSAGE_CLOSE: &str = "<|close|>message<|sep|>";
 pub const CALL_CLOSE: &str = "<|close|>call<|sep|>";
 pub const ARGUMENT_CLOSE: &str = "<|close|>argument<|sep|>";
 
-const REASON_MARKERS: [&str; 6] = [
+const REASON_MARKERS: [&str; 5] = [
     THINK_CLOSE,
     TOOLS_OPEN,
     RESPONSE_OPEN,
     RESPONSE_CLOSE,
     MESSAGE_CLOSE,
-    THINK_OPEN,
 ];
 
 const PARTIAL_MARKER_SUFFIXES: &[&str] = &[
@@ -84,16 +83,22 @@ fn push_tool(out: &mut Vec<ParsedDelta>, tool_index: usize, name: Option<String>
     }));
 }
 
+fn encode_non_string_arg(raw: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(parsed) => serde_json::to_string(&parsed).unwrap_or_else(|_| raw.to_string()),
+        Err(_) => serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".into()),
+    }
+}
+
 enum ReasonPhase {
     DetectStart,
-    InReasoning { stripped_open: bool },
+    InReasoning { at_start: bool, emitted_any: bool },
     Done { strip_delayed_think_close: bool },
 }
 
 /// Streaming parser for Kimi K3 / K3.1 Pro XTML multi-channel outputs.
 pub struct KimiK3StreamParser {
     phase: ReasonPhase,
-    streamed_reasoning: String,
     reason_buf: String,
     tool_parser: KimiK3ToolStreamState,
 }
@@ -102,11 +107,13 @@ impl KimiK3StreamParser {
     pub fn new(force_reasoning: bool) -> Self {
         Self {
             phase: if force_reasoning {
-                ReasonPhase::InReasoning { stripped_open: false }
+                ReasonPhase::InReasoning {
+                    at_start: true,
+                    emitted_any: false,
+                }
             } else {
                 ReasonPhase::DetectStart
             },
-            streamed_reasoning: String::new(),
             reason_buf: String::new(),
             tool_parser: KimiK3ToolStreamState::default(),
         }
@@ -144,24 +151,42 @@ impl StreamParser for KimiK3StreamParser {
         self.reason_buf.push_str(chunk);
 
         if matches!(self.phase, ReasonPhase::DetectStart) {
-            if let Some(open_idx) = self.reason_buf.find(THINK_OPEN) {
-                self.reason_buf.drain(..open_idx + THINK_OPEN.len());
-                self.phase = ReasonPhase::InReasoning { stripped_open: true };
-            } else if THINK_OPEN.starts_with(&self.reason_buf) {
+            let trimmed_lead = self.reason_buf.len() - self.reason_buf.trim_start().len();
+            let rest = &self.reason_buf[trimmed_lead..];
+            if rest.starts_with(THINK_OPEN) {
+                self.reason_buf.drain(..trimmed_lead + THINK_OPEN.len());
+                self.phase = ReasonPhase::InReasoning {
+                    at_start: false,
+                    emitted_any: false,
+                };
+            } else if rest.is_empty() || THINK_OPEN.starts_with(rest) {
                 return out;
             } else {
-                self.phase = ReasonPhase::Done { strip_delayed_think_close: false };
+                self.phase = ReasonPhase::Done {
+                    strip_delayed_think_close: false,
+                };
             }
         }
 
-        if let ReasonPhase::InReasoning { stripped_open } = &mut self.phase {
-            if !*stripped_open {
-                if let Some(open_idx) = self.reason_buf.find(THINK_OPEN) {
-                    self.reason_buf.drain(..open_idx + THINK_OPEN.len());
-                    *stripped_open = true;
+        if let ReasonPhase::InReasoning {
+            at_start,
+            emitted_any,
+        } = &mut self.phase
+        {
+            // Only strip an optional leading `<|open|>think<|sep|>` before any reasoning
+            // has been emitted; never discard text if the tag appears later mid-thought.
+            if *at_start {
+                let trimmed_lead = self.reason_buf.len() - self.reason_buf.trim_start().len();
+                let rest = &self.reason_buf[trimmed_lead..];
+                if rest.starts_with(THINK_OPEN) {
+                    self.reason_buf.drain(..trimmed_lead + THINK_OPEN.len());
+                    *at_start = false;
+                } else if rest.is_empty() || THINK_OPEN.starts_with(rest) {
+                    return out;
+                } else {
+                    *at_start = false;
                 }
             }
-            let stripped_open_now = *stripped_open;
             let close_idx = self.reason_buf.find(THINK_CLOSE);
             let tools_idx = self.reason_buf.find(TOOLS_OPEN);
             let channel_idx = [self.reason_buf.find(RESPONSE_OPEN), tools_idx]
@@ -170,13 +195,22 @@ impl StreamParser for KimiK3StreamParser {
                 .min();
 
             // Skipped think: bare answer closed with `<|close|>response<|sep|>` before any think close / channel open.
+            // Never replay already-streamed reasoning deltas as content (SSE cannot retract emitted chunks).
             if let Some(rc_idx) = self.reason_buf.find(RESPONSE_CLOSE) {
-                if close_idx.map_or(true, |b| rc_idx < b) && channel_idx.map_or(true, |b| rc_idx < b) {
-                    let replay = std::mem::take(&mut self.streamed_reasoning);
-                    self.phase = ReasonPhase::Done { strip_delayed_think_close: true };
-                    if !replay.is_empty() {
-                        self.tool_parser.push(&replay, &mut out);
+                if close_idx.map_or(true, |b| rc_idx < b)
+                    && channel_idx.map_or(true, |b| rc_idx < b)
+                {
+                    let already_streamed = *emitted_any;
+                    if already_streamed {
+                        let tail = self.reason_buf[..rc_idx].to_string();
+                        self.reason_buf.drain(..rc_idx + RESPONSE_CLOSE.len());
+                        if !tail.is_empty() {
+                            out.push(ParsedDelta::Reasoning(tail));
+                        }
                     }
+                    self.phase = ReasonPhase::Done {
+                        strip_delayed_think_close: true,
+                    };
                     self.drain_content(true, &mut out);
                     return out;
                 }
@@ -186,8 +220,9 @@ impl StreamParser for KimiK3StreamParser {
                 if !tools_idx.map_or(false, |t_idx| t_idx < c_idx) {
                     let reasoning_part = self.reason_buf[..c_idx].to_string();
                     self.reason_buf.drain(..c_idx + THINK_CLOSE.len());
-                    self.phase = ReasonPhase::Done { strip_delayed_think_close: false };
-                    self.streamed_reasoning.clear();
+                    self.phase = ReasonPhase::Done {
+                        strip_delayed_think_close: false,
+                    };
                     if !reasoning_part.is_empty() {
                         out.push(ParsedDelta::Reasoning(reasoning_part));
                     }
@@ -197,10 +232,12 @@ impl StreamParser for KimiK3StreamParser {
             }
 
             if let Some(ch_idx) = channel_idx {
-                let reasoning_part = strip_partial_marker_suffix(&self.reason_buf[..ch_idx]).to_string();
+                let reasoning_part =
+                    strip_partial_marker_suffix(&self.reason_buf[..ch_idx]).to_string();
                 self.reason_buf.drain(..ch_idx);
-                self.phase = ReasonPhase::Done { strip_delayed_think_close: true };
-                self.streamed_reasoning.clear();
+                self.phase = ReasonPhase::Done {
+                    strip_delayed_think_close: true,
+                };
                 if !reasoning_part.is_empty() {
                     out.push(ParsedDelta::Reasoning(reasoning_part));
                 }
@@ -208,12 +245,12 @@ impl StreamParser for KimiK3StreamParser {
                 return out;
             }
 
-            let markers = if stripped_open_now { &REASON_MARKERS[..5] } else { &REASON_MARKERS[..] };
-            let safe_len = self.reason_buf.len() - partial_suffix_len(&self.reason_buf, markers);
+            let safe_len =
+                self.reason_buf.len() - partial_suffix_len(&self.reason_buf, &REASON_MARKERS);
             let emit_str = strip_partial_marker_suffix(&self.reason_buf[..safe_len]).to_string();
             self.reason_buf.drain(..emit_str.len());
             if !emit_str.is_empty() {
-                self.streamed_reasoning.push_str(&emit_str);
+                *emitted_any = true;
                 out.push(ParsedDelta::Reasoning(emit_str));
             }
             return out;
@@ -267,15 +304,21 @@ struct KimiK3ToolStreamState {
 impl KimiK3ToolStreamState {
     fn push(&mut self, text: &str, out: &mut Vec<ParsedDelta>) {
         self.buffer.push_str(text);
-        if !self.in_tools {
-            if let Some(open_idx) = self.buffer.find(TOOLS_OPEN) {
-                let pending = strip_channel_markers(&self.buffer[..open_idx]);
-                self.buffer.drain(..open_idx + TOOLS_OPEN.len());
-                if !pending.is_empty() {
-                    out.push(ParsedDelta::Content(pending));
+        self.drain_buffer(out);
+    }
+
+    fn drain_buffer(&mut self, out: &mut Vec<ParsedDelta>) {
+        loop {
+            if !self.in_tools {
+                if let Some(open_idx) = self.buffer.find(TOOLS_OPEN) {
+                    let pending = strip_channel_markers(&self.buffer[..open_idx]);
+                    self.buffer.drain(..open_idx + TOOLS_OPEN.len());
+                    if !pending.is_empty() {
+                        out.push(ParsedDelta::Content(pending));
+                    }
+                    self.in_tools = true;
+                    continue;
                 }
-                self.in_tools = true;
-            } else {
                 let holdback = partial_suffix_len(
                     &self.buffer,
                     &[TOOLS_OPEN, RESPONSE_OPEN, RESPONSE_CLOSE, MESSAGE_CLOSE],
@@ -288,15 +331,18 @@ impl KimiK3ToolStreamState {
                         out.push(ParsedDelta::Content(pending));
                     }
                 }
-                return;
+                break;
+            }
+            if !self.stream_calls(out) {
+                break;
             }
         }
-        self.stream_calls(out);
     }
 
     fn finish(&mut self, out: &mut Vec<ParsedDelta>) {
+        self.drain_buffer(out);
         if self.in_tools {
-            self.stream_calls(out);
+            self.flush_truncated_call(out);
             return;
         }
         if !self.buffer.is_empty() {
@@ -308,8 +354,36 @@ impl KimiK3ToolStreamState {
         }
     }
 
-    fn stream_calls(&mut self, out: &mut Vec<ParsedDelta>) {
+    fn flush_truncated_call(&mut self, out: &mut Vec<ParsedDelta>) {
+        if let Some(arg_type) = self.argument_type.take() {
+            let tool_idx = self.current_tool_idx.unwrap_or(0);
+            let rem = strip_partial_marker_suffix(&self.buffer).to_string();
+            self.buffer.clear();
+            if arg_type == "string" {
+                if !rem.is_empty() {
+                    push_tool(out, tool_idx, None, json_escape_inner_string(&rem));
+                }
+                push_tool(out, tool_idx, None, "\"");
+            } else {
+                self.argument_value.push_str(&rem);
+                let raw = std::mem::take(&mut self.argument_value);
+                if !raw.is_empty() {
+                    push_tool(out, tool_idx, None, encode_non_string_arg(&raw));
+                }
+            }
+        }
+        if self.in_call {
+            push_tool(out, self.current_tool_idx.unwrap_or(0), None, "}");
+            self.in_call = false;
+        }
+        self.buffer.clear();
+    }
+
+    /// Parse buffered tool XTML; returns `true` if `TOOLS_CLOSE` exited tool mode so caller
+    /// should continue draining subsequent content or tool blocks.
+    fn stream_calls(&mut self, out: &mut Vec<ParsedDelta>) -> bool {
         let mut pos = 0;
+        let mut exited_tools = false;
         while pos < self.buffer.len() {
             let remaining = &self.buffer[pos..];
 
@@ -336,11 +410,7 @@ impl KimiK3ToolStreamState {
                     push_tool(out, tool_idx, None, "\"");
                 } else {
                     let raw = std::mem::take(&mut self.argument_value);
-                    let encoded = match serde_json::from_str::<serde_json::Value>(&raw) {
-                        Ok(parsed) => serde_json::to_string(&parsed).unwrap_or(raw),
-                        Err(_) => serde_json::to_string(&raw).unwrap_or_else(|_| "\"\"".into()),
-                    };
-                    push_tool(out, tool_idx, None, encoded);
+                    push_tool(out, tool_idx, None, encode_non_string_arg(&raw));
                 }
 
                 pos += ARGUMENT_CLOSE.len();
@@ -353,8 +423,14 @@ impl KimiK3ToolStreamState {
             let remaining = &self.buffer[pos..];
 
             if remaining.starts_with(TOOLS_CLOSE) {
+                if self.in_call {
+                    push_tool(out, self.current_tool_idx.unwrap_or(0), None, "}");
+                    self.in_call = false;
+                }
                 pos += TOOLS_CLOSE.len();
-                continue;
+                self.in_tools = false;
+                exited_tools = true;
+                break;
             }
             if self.in_call && remaining.starts_with(CALL_CLOSE) {
                 push_tool(out, self.current_tool_idx.unwrap_or(0), None, "}");
@@ -396,5 +472,6 @@ impl KimiK3ToolStreamState {
         if pos > 0 {
             self.buffer.drain(..pos);
         }
+        exited_tools
     }
 }

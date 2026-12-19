@@ -29,9 +29,44 @@ pub fn apply_cache_headers(resp: &mut Response, meta: ResponseHeaderMeta) {
     }
 }
 
+#[derive(Default)]
+struct CompletionOffsetTracker {
+    char_offset: usize,
+    pending_utf8: Vec<u8>,
+}
+
+impl CompletionOffsetTracker {
+    fn advance(&mut self, raw_bytes: &[u8]) {
+        self.pending_utf8.extend_from_slice(raw_bytes);
+        loop {
+            match std::str::from_utf8(&self.pending_utf8) {
+                Ok(valid) => {
+                    self.char_offset += valid.chars().count();
+                    self.pending_utf8.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        let valid = std::str::from_utf8(&self.pending_utf8[..valid_len]).unwrap();
+                        self.char_offset += valid.chars().count();
+                    }
+                    if let Some(bad_len) = err.error_len() {
+                        self.char_offset += 1;
+                        self.pending_utf8.drain(..valid_len + bad_len);
+                    } else {
+                        self.pending_utf8.drain(..valid_len);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn build_completion_logprobs(
     entries: Vec<TokenLogprobEntry>,
-    offset: &mut usize,
+    tracker: &mut CompletionOffsetTracker,
 ) -> Option<CompletionLogprobs> {
     if entries.is_empty() {
         return None;
@@ -41,8 +76,8 @@ fn build_completion_logprobs(
     let mut top_logprobs = Vec::with_capacity(entries.len());
     let mut text_offset = Vec::with_capacity(entries.len());
     for entry in entries {
-        text_offset.push(*offset);
-        *offset += entry.token.len();
+        text_offset.push(tracker.char_offset);
+        tracker.advance(&entry.bytes);
         tokens.push(entry.token);
         token_logprobs.push(entry.logprob);
         let top_map: BTreeMap<String, f32> = entry
@@ -84,7 +119,7 @@ impl Drop for DisconnectCancelGuard {
 
 enum SseFormat {
     Chat { sent_role: bool },
-    Completion { text_offset: usize },
+    Completion { tracker: CompletionOffsetTracker },
 }
 
 enum PendingTail {
@@ -205,9 +240,9 @@ impl Stream for OpenAiSseStream {
                                 None,
                             )
                         }
-                        SseFormat::Completion { text_offset } => {
+                        SseFormat::Completion { tracker } => {
                             let entries = std::mem::take(&mut this.pending_logprobs);
-                            let logprobs = build_completion_logprobs(entries, text_offset);
+                            let logprobs = build_completion_logprobs(entries, tracker);
                             this.completion_chunk(
                                 vec![CompletionChoice {
                                     index: 0,
@@ -273,10 +308,10 @@ impl Stream for OpenAiSseStream {
                         );
                         return Poll::Ready(Some(Ok(Event::default().data(data))));
                     }
-                    SseFormat::Completion { text_offset } => match ev {
+                    SseFormat::Completion { tracker } => match ev {
                         StreamEvent::ContentDelta(text) | StreamEvent::ReasoningDelta(text) => {
                             let entries = std::mem::take(&mut this.pending_logprobs);
-                            let logprobs = build_completion_logprobs(entries, text_offset);
+                            let logprobs = build_completion_logprobs(entries, tracker);
                             let data = this.completion_chunk(
                                 vec![CompletionChoice {
                                     index: 0,
@@ -312,7 +347,9 @@ pub fn sse_response(
         format: if is_chat {
             SseFormat::Chat { sent_role: false }
         } else {
-            SseFormat::Completion { text_offset: 0 }
+            SseFormat::Completion {
+                tracker: CompletionOffsetTracker::default(),
+            }
         },
         pending_logprobs: Vec::new(),
         pending_usage: None,
@@ -335,6 +372,7 @@ pub async fn collect_chat_response(
     let mut tool_map: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     let mut logprobs_content = Vec::new();
     let (mut usage, mut finish_reason) = (Usage::new(0, 0), FinishReason::Eos);
+    let mut saw_finish = false;
     let mut header_meta = started.header_meta;
 
     while let Some(ev) = started.events.recv().await {
@@ -361,7 +399,10 @@ pub async fn collect_chat_response(
                 usage = u;
                 header_meta = hm;
             }
-            StreamEvent::Finish(r) => finish_reason = r,
+            StreamEvent::Finish(r) => {
+                finish_reason = r;
+                saw_finish = true;
+            }
             StreamEvent::Error(err) => {
                 guard.disarm();
                 return Err(err);
@@ -370,6 +411,11 @@ pub async fn collect_chat_response(
     }
 
     guard.disarm();
+    if !saw_finish {
+        return Err(GatewayError::UpstreamError(
+            "upstream stream terminated without Finish event".into(),
+        ));
+    }
     let tool_calls = (!tool_map.is_empty()).then(|| {
         tool_map
             .into_values()
@@ -414,6 +460,7 @@ pub async fn collect_completion_response(
     let mut text = String::new();
     let mut logprobs_entries = Vec::new();
     let (mut usage, mut finish_reason) = (Usage::new(0, 0), FinishReason::Eos);
+    let mut saw_finish = false;
     let mut header_meta = started.header_meta;
 
     while let Some(ev) = started.events.recv().await {
@@ -428,7 +475,10 @@ pub async fn collect_completion_response(
                 usage = u;
                 header_meta = hm;
             }
-            StreamEvent::Finish(r) => finish_reason = r,
+            StreamEvent::Finish(r) => {
+                finish_reason = r;
+                saw_finish = true;
+            }
             StreamEvent::Error(err) => {
                 guard.disarm();
                 return Err(err);
@@ -437,8 +487,13 @@ pub async fn collect_completion_response(
     }
 
     guard.disarm();
-    let mut offset = 0usize;
-    let logprobs = build_completion_logprobs(logprobs_entries, &mut offset);
+    if !saw_finish {
+        return Err(GatewayError::UpstreamError(
+            "upstream stream terminated without Finish event".into(),
+        ));
+    }
+    let mut tracker = CompletionOffsetTracker::default();
+    let logprobs = build_completion_logprobs(logprobs_entries, &mut tracker);
     Ok((
         CompletionResponse {
             id: started.request_id,
@@ -459,4 +514,50 @@ pub async fn collect_completion_response(
 
 pub fn error_into_response(err: GatewayError) -> Response {
     (err.status_code(), Json(OpenAiErrorResponse::from(&err))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn collectors_reject_truncated_stream_without_finish_event() {
+        for is_chat in [true, false] {
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(StreamEvent::ContentDelta("partial".into()))
+                .await
+                .unwrap();
+            drop(tx); // close stream without Finish or Error
+
+            let started = StartedInference {
+                request_id: "req-1".into(),
+                model: "m".into(),
+                created: 1,
+                header_meta: ResponseHeaderMeta::default(),
+                events: rx,
+            };
+            let guard = DisconnectCancelGuard::new(CancellationToken::new());
+            let err = if is_chat {
+                collect_chat_response(started, guard).await.unwrap_err()
+            } else {
+                collect_completion_response(started, guard).await.unwrap_err()
+            };
+            assert!(matches!(err, GatewayError::UpstreamError(_)));
+        }
+    }
+
+    #[test]
+    fn completion_text_offset_tracks_split_utf8_characters_without_drift() {
+        let entries = vec![
+            TokenLogprobEntry { token: "\u{FFFD}".into(), logprob: -0.1, bytes: vec![0xE4], top_logprobs: vec![] },
+            TokenLogprobEntry { token: "\u{FFFD}".into(), logprob: -0.2, bytes: vec![0xB8], top_logprobs: vec![] },
+            TokenLogprobEntry { token: "\u{FFFD}".into(), logprob: -0.3, bytes: vec![0xAD], top_logprobs: vec![] },
+            TokenLogprobEntry { token: "a".into(), logprob: -0.4, bytes: vec![b'a'], top_logprobs: vec![] },
+        ];
+        let mut tracker = CompletionOffsetTracker::default();
+        let lp = build_completion_logprobs(entries, &mut tracker).unwrap();
+        assert_eq!(lp.text_offset, vec![0, 0, 0, 1]);
+        assert_eq!(tracker.char_offset, 2);
+    }
 }

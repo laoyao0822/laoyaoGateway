@@ -194,12 +194,21 @@ async fn run() -> Result<(), String> {
     tracing::info!("initiating graceful drain and shutdown");
     workers.drain_and_shutdown().await;
 
-    let _ = http_task.await;
+    // Bound final server join so stalled SSE / peer streams cannot block process exit indefinitely.
+    let join_grace = std::time::Duration::from_secs(5);
+    async fn join_bounded(name: &str, handle: tokio::task::JoinHandle<()>, grace: std::time::Duration) {
+        let abort_handle = handle.abort_handle();
+        if tokio::time::timeout(grace, handle).await.is_err() {
+            tracing::warn!(server = name, "forcing server task abort after shutdown grace");
+            abort_handle.abort();
+        }
+    }
+    join_bounded("http", http_task, join_grace).await;
     if let Some(h) = admin_task {
-        let _ = h.await;
+        join_bounded("admin", h, join_grace).await;
     }
     if let Some(h) = peer_sync_task {
-        let _ = h.await;
+        join_bounded("peer_sync", h, join_grace).await;
     }
     tracing::info!("laoyao-gateway exited cleanly");
     Ok(())

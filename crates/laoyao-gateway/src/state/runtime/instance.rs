@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::Deserialize;
@@ -7,6 +7,30 @@ use serde::Deserialize;
 use crate::control::LoadGuard;
 
 const NEVER_POLLED: u64 = u64::MAX;
+
+// Packed into a single `AtomicU64`: top 2 bits = circuit tag, bottom 62 bits = payload
+// (`open_until_mono_ms` for Open, monotonic `probe_gen` for HalfOpenProbing).
+const CIRCUIT_CLOSED: u8 = 0;
+const CIRCUIT_OPEN: u8 = 1;
+const CIRCUIT_HALF_OPEN_IDLE: u8 = 2;
+const CIRCUIT_HALF_OPEN_PROBING: u8 = 3;
+const CIRCUIT_STATE_SHIFT: u32 = 62;
+const CIRCUIT_PAYLOAD_MASK: u64 = (1u64 << CIRCUIT_STATE_SHIFT) - 1;
+
+#[inline]
+const fn pack_circuit(tag: u8, payload: u64) -> u64 {
+    ((tag as u64) << CIRCUIT_STATE_SHIFT) | (payload & CIRCUIT_PAYLOAD_MASK)
+}
+
+#[inline]
+const fn unpack_tag(raw: u64) -> u8 {
+    (raw >> CIRCUIT_STATE_SHIFT) as u8
+}
+
+#[inline]
+const fn unpack_payload(raw: u64) -> u64 {
+    raw & CIRCUIT_PAYLOAD_MASK
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -17,10 +41,10 @@ pub enum CircuitState {
 }
 
 impl CircuitState {
-    fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Open,
-            2 => Self::HalfOpen,
+    fn from_tag(tag: u8) -> Self {
+        match tag {
+            CIRCUIT_OPEN => Self::Open,
+            CIRCUIT_HALF_OPEN_IDLE | CIRCUIT_HALF_OPEN_PROBING => Self::HalfOpen,
             _ => Self::Closed,
         }
     }
@@ -142,10 +166,9 @@ pub struct InstanceRuntime {
     local_inflight_reqs: AtomicU32,
     local_inflight_tokens: AtomicU64,
 
-    circuit_state: AtomicU8,
+    circuit: AtomicU64,
+    next_probe_gen: AtomicU64,
     consecutive_failures: AtomicU32,
-    open_until_mono_ms: AtomicU64,
-    half_open_probe_inflight: AtomicBool,
 }
 
 impl Default for InstanceRuntime {
@@ -169,10 +192,9 @@ impl InstanceRuntime {
             delta_since_poll_tokens: AtomicU64::new(0),
             local_inflight_reqs: AtomicU32::new(0),
             local_inflight_tokens: AtomicU64::new(0),
-            circuit_state: AtomicU8::new(CircuitState::Closed as u8),
+            circuit: AtomicU64::new(pack_circuit(CIRCUIT_CLOSED, 0)),
+            next_probe_gen: AtomicU64::new(1),
             consecutive_failures: AtomicU32::new(0),
-            open_until_mono_ms: AtomicU64::new(0),
-            half_open_probe_inflight: AtomicBool::new(false),
         }
     }
 
@@ -205,6 +227,31 @@ impl InstanceRuntime {
 
     /// Acquire an automatic `LoadGuard` incrementing both persistent inflight and gap deltas.
     pub fn acquire_load_guard(self: &Arc<Self>, tokens: u64) -> LoadGuard {
+        self.acquire_load_guard_inner(tokens, None)
+    }
+
+    /// Atomically acquire circuit admission and an automatic `LoadGuard`.
+    /// When the circuit admits a `HalfOpenProbe`, the returned `LoadGuard` owns that exact
+    /// probe generation and automatically releases it on Drop if no terminal outcome moved
+    /// the circuit to `Closed` or `Open`.
+    pub fn try_acquire_guarded(
+        self: &Arc<Self>,
+        tokens: u64,
+        now_mono_ms: u64,
+    ) -> Option<LoadGuard> {
+        let probe_gen = match self.try_acquire_circuit_inner(now_mono_ms) {
+            CircuitClaim::Allowed => None,
+            CircuitClaim::HalfOpenProbe(gen) => Some(gen),
+            CircuitClaim::Rejected => return None,
+        };
+        Some(self.acquire_load_guard_inner(tokens, probe_gen))
+    }
+
+    fn acquire_load_guard_inner(
+        self: &Arc<Self>,
+        tokens: u64,
+        probe_gen: Option<u64>,
+    ) -> LoadGuard {
         self.local_inflight_reqs.fetch_add(1, Ordering::Relaxed);
         self.local_inflight_tokens.fetch_add(tokens, Ordering::Relaxed);
         self.delta_since_poll_reqs.fetch_add(1, Ordering::Relaxed);
@@ -216,6 +263,9 @@ impl InstanceRuntime {
             sat_sub_u64(&rt.local_inflight_tokens, tokens);
             sat_sub_u32(&rt.delta_since_poll_reqs, 1);
             sat_sub_u64(&rt.delta_since_poll_tokens, tokens);
+            if let Some(gen) = probe_gen {
+                rt.release_probe_gen(gen);
+            }
         })
     }
 
@@ -249,9 +299,11 @@ impl InstanceRuntime {
                 (local_reqs, local_tokens, 0, 0, 0)
             };
 
-        let circuit_state = self.circuit_state();
-        let circuit_open_blocking = circuit_state == CircuitState::Open
-            && now_mono_ms < self.open_until_mono_ms.load(Ordering::Acquire);
+        let raw_circuit = self.circuit.load(Ordering::Acquire);
+        let tag = unpack_tag(raw_circuit);
+        let circuit_state = CircuitState::from_tag(tag);
+        let circuit_open_blocking =
+            tag == CIRCUIT_OPEN && now_mono_ms < unpack_payload(raw_circuit);
 
         InstanceLoadView {
             effective_reqs,
@@ -269,7 +321,7 @@ impl InstanceRuntime {
     }
 
     pub fn circuit_state(&self) -> CircuitState {
-        CircuitState::from_u8(self.circuit_state.load(Ordering::Acquire))
+        CircuitState::from_tag(unpack_tag(self.circuit.load(Ordering::Acquire)))
     }
 
     /// True when this instance is healthy enough to serve as a cross-instance `PrefixPull` KV source.
@@ -279,68 +331,117 @@ impl InstanceRuntime {
     }
 
     pub fn try_acquire_circuit(&self, now_mono_ms: u64) -> CircuitAcquire {
-        match self.circuit_state() {
-            CircuitState::Closed => CircuitAcquire::Allowed,
-            CircuitState::Open => {
-                if now_mono_ms < self.open_until_mono_ms.load(Ordering::Acquire) {
-                    return CircuitAcquire::Rejected;
+        match self.try_acquire_circuit_inner(now_mono_ms) {
+            CircuitClaim::Allowed => CircuitAcquire::Allowed,
+            CircuitClaim::HalfOpenProbe(_) => CircuitAcquire::HalfOpenProbe,
+            CircuitClaim::Rejected => CircuitAcquire::Rejected,
+        }
+    }
+
+    fn try_acquire_circuit_inner(&self, now_mono_ms: u64) -> CircuitClaim {
+        loop {
+            let cur = self.circuit.load(Ordering::Acquire);
+            match unpack_tag(cur) {
+                CIRCUIT_CLOSED => return CircuitClaim::Allowed,
+                tag @ (CIRCUIT_OPEN | CIRCUIT_HALF_OPEN_IDLE) => {
+                    if tag == CIRCUIT_OPEN && now_mono_ms < unpack_payload(cur) {
+                        return CircuitClaim::Rejected;
+                    }
+                    let gen = self.alloc_probe_gen();
+                    if self
+                        .circuit
+                        .compare_exchange(
+                            cur,
+                            pack_circuit(CIRCUIT_HALF_OPEN_PROBING, gen),
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return CircuitClaim::HalfOpenProbe(gen);
+                    }
                 }
-                let _ = self.circuit_state.compare_exchange(
-                    CircuitState::Open as u8,
-                    CircuitState::HalfOpen as u8,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                self.try_claim_probe()
+                _ => return CircuitClaim::Rejected,
             }
-            CircuitState::HalfOpen => self.try_claim_probe(),
         }
     }
 
-    fn try_claim_probe(&self) -> CircuitAcquire {
-        if self
-            .half_open_probe_inflight
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            CircuitAcquire::HalfOpenProbe
-        } else {
-            CircuitAcquire::Rejected
-        }
+    fn alloc_probe_gen(&self) -> u64 {
+        let g = self.next_probe_gen.fetch_add(1, Ordering::Relaxed) & CIRCUIT_PAYLOAD_MASK;
+        if g == 0 { 1 } else { g }
     }
 
-    fn open_circuit(&self, now_mono_ms: u64, cfg: &CircuitConfig) {
-        self.open_until_mono_ms
-            .store(now_mono_ms.saturating_add(cfg.open_duration_ms), Ordering::Release);
-        self.circuit_state.store(CircuitState::Open as u8, Ordering::Release);
-        self.half_open_probe_inflight.store(false, Ordering::Release);
+    fn release_probe_gen(&self, gen: u64) {
+        let _ = self.circuit.compare_exchange(
+            pack_circuit(CIRCUIT_HALF_OPEN_PROBING, gen),
+            pack_circuit(CIRCUIT_HALF_OPEN_IDLE, 0),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     pub fn record_success(&self) {
         self.consecutive_failures.store(0, Ordering::Relaxed);
-        self.half_open_probe_inflight.store(false, Ordering::Release);
-        self.circuit_state.store(CircuitState::Closed as u8, Ordering::Release);
+        self.circuit
+            .store(pack_circuit(CIRCUIT_CLOSED, 0), Ordering::Release);
     }
 
     pub fn record_retryable_failure(&self, now_mono_ms: u64, cfg: &CircuitConfig) {
-        match self.circuit_state() {
-            CircuitState::Open => {}
-            CircuitState::HalfOpen => self.open_circuit(now_mono_ms, cfg),
-            CircuitState::Closed => {
-                let fails = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
-                if fails >= cfg.failure_threshold.max(1) {
-                    self.open_circuit(now_mono_ms, cfg);
+        let open_val = pack_circuit(
+            CIRCUIT_OPEN,
+            now_mono_ms.saturating_add(cfg.open_duration_ms),
+        );
+        loop {
+            let cur = self.circuit.load(Ordering::Acquire);
+            match unpack_tag(cur) {
+                CIRCUIT_OPEN => return,
+                CIRCUIT_HALF_OPEN_IDLE | CIRCUIT_HALF_OPEN_PROBING => {
+                    if self
+                        .circuit
+                        .compare_exchange(cur, open_val, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return;
+                    }
                 }
+                CIRCUIT_CLOSED => {
+                    let fails = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+                    if fails >= cfg.failure_threshold.max(1) {
+                        let _ = self.circuit.compare_exchange(
+                            cur,
+                            open_val,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    return;
+                }
+                _ => return,
             }
         }
     }
 
-    /// Release the single HalfOpen probe token if the probe was cancelled by client disconnect.
+    /// Release an active HalfOpen probe slot without closing or reopening the circuit.
     pub fn release_cancelled_probe(&self) {
-        if self.circuit_state() == CircuitState::HalfOpen {
-            self.half_open_probe_inflight.store(false, Ordering::Release);
+        let mut cur = self.circuit.load(Ordering::Acquire);
+        while unpack_tag(cur) == CIRCUIT_HALF_OPEN_PROBING {
+            match self.circuit.compare_exchange_weak(
+                cur,
+                pack_circuit(CIRCUIT_HALF_OPEN_IDLE, 0),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
         }
     }
+}
+
+enum CircuitClaim {
+    Allowed,
+    HalfOpenProbe(u64),
+    Rejected,
 }
 
 macro_rules! impl_sat_sub {

@@ -1,7 +1,7 @@
 use crate::control::routing::scorer::LoadScorer;
 use crate::control::{fast_rand_u64, SelectedInstance};
 use crate::protocol::internal::{GatewayError, RemoteKvHint};
-use crate::state::{CircuitAcquire, InstanceEntry, InstanceLoadView, PoolLoadView, PoolRole};
+use crate::state::{InstanceEntry, InstanceLoadView, PoolLoadView, PoolRole};
 
 pub struct EvaluatedCandidate<'a> {
     pub entry: &'a InstanceEntry,
@@ -78,18 +78,15 @@ impl PoolSampler {
         now_mono_ms: u64,
         remote_kv_hint: Option<RemoteKvHint>,
     ) -> Option<SelectedInstance> {
-        match entry.runtime.try_acquire_circuit(now_mono_ms) {
-            CircuitAcquire::Allowed | CircuitAcquire::HalfOpenProbe => {
-                let load_guard = entry.runtime.acquire_load_guard(incoming_tokens as u64);
-                Some(SelectedInstance {
-                    instance_id: entry.instance_id.clone(),
-                    grpc_addr: entry.grpc_addr.clone(),
-                    remote_kv_hint,
-                    load_guard,
-                })
-            }
-            CircuitAcquire::Rejected => None,
-        }
+        let load_guard = entry
+            .runtime
+            .try_acquire_guarded(incoming_tokens as u64, now_mono_ms)?;
+        Some(SelectedInstance {
+            instance_id: entry.instance_id.clone(),
+            grpc_addr: entry.grpc_addr.clone(),
+            remote_kv_hint,
+            load_guard,
+        })
     }
 
     /// Acquire the first circuit-available instance from a pre-ordered candidate slice.

@@ -134,9 +134,11 @@ impl PipelineOrchestrator {
         {
             Ok(a) => a,
             Err(err) => {
+                // Bucket unadmitted/unknown models under a fixed label so untrusted model/version
+                // strings cannot create unbounded Prometheus telemetry series.
                 self.telemetry.record_outcome(
-                    &req.logical_model,
-                    req.explicit_version.as_deref().unwrap_or("unknown"),
+                    "_unadmitted",
+                    "_unknown",
                     err.status_code().as_u16(),
                     err.error_type(),
                 );
@@ -152,6 +154,10 @@ impl PipelineOrchestrator {
             .encode_input(admitted.assets.clone(), req.input.clone(), &cancel_token)
             .await
             .and_then(|enc| {
+                validate_stop_token_ids(
+                    &req.sampling.stop_token_ids,
+                    admitted.assets.text.tokenizer.vocab_size(),
+                )?;
                 validate_context_budget(
                     enc.token_ids.len(),
                     admitted.assets.max_context_tokens(),
@@ -253,6 +259,27 @@ impl OutputPipeline {
         }
     }
 
+    fn filter_parsed(&mut self, deltas: Vec<ParsedDelta>) -> (Vec<ParsedDelta>, bool) {
+        let mut filtered = Vec::with_capacity(deltas.len());
+        let mut hit_stop = false;
+        for delta in deltas {
+            match delta {
+                ParsedDelta::Content(c) => {
+                    let step = self.stop_matcher.push(&c);
+                    if !step.emitted.is_empty() {
+                        filtered.push(ParsedDelta::Content(step.emitted));
+                    }
+                    if step.hit_stop {
+                        hit_stop = true;
+                        break;
+                    }
+                }
+                other => filtered.push(other),
+            }
+        }
+        (filtered, hit_stop)
+    }
+
     async fn push_text(
         &mut self,
         text: &str,
@@ -263,17 +290,16 @@ impl OutputPipeline {
         if text.is_empty() {
             return Ok(false);
         }
-        let step = self.stop_matcher.push(text);
-        if !step.emitted.is_empty() {
-            let deltas = self.parser.push(&step.emitted);
-            emit_deltas(deltas, ctx, env, ready_tx, self.client_write_timeout).await?;
-        }
-        Ok(step.hit_stop)
+        let deltas = self.parser.push(text);
+        let (filtered, hit_stop) = self.filter_parsed(deltas);
+        emit_deltas(filtered, ctx, env, ready_tx, self.client_write_timeout).await?;
+        Ok(hit_stop)
     }
 
     async fn push_tokens(
         &mut self,
         tokens: &[TokenId],
+        raw_logprobs: &[InferTokenLogprob],
         ctx: &mut RequestContext,
         env: &AttemptEnv<'_>,
         ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
@@ -290,7 +316,39 @@ impl OutputPipeline {
                 now.duration_since(ctx.started_at),
             );
         }
+
+        // When stop sequences are configured, advance token-by-token so a stop match never
+        // leaks post-stop `token_logprobs` or over-counts emitted tokens.
+        if self.stop_matcher.has_stops() {
+            for (idx, &tok) in tokens.iter().enumerate() {
+                let piece = self
+                    .detokenizer
+                    .push_tokens(&[tok])
+                    .map_err(|e| StepAbort::Fatal(GatewayError::Internal(e.to_string())))?;
+                let deltas = if piece.is_empty() {
+                    Vec::new()
+                } else {
+                    self.parser.push(&piece)
+                };
+                let (filtered, hit_stop) = self.filter_parsed(deltas);
+                if !hit_stop {
+                    ctx.emitted_token_ids.push(tok);
+                    if let Some(lp) = raw_logprobs.get(idx) {
+                        append_token_logprobs(ctx, std::slice::from_ref(lp))?;
+                    }
+                }
+                emit_deltas(filtered, ctx, env, ready_tx, self.client_write_timeout).await?;
+                if hit_stop {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+
         ctx.emitted_token_ids.extend_from_slice(tokens);
+        if !raw_logprobs.is_empty() {
+            append_token_logprobs(ctx, raw_logprobs)?;
+        }
         let piece = self
             .detokenizer
             .push_tokens(tokens)
@@ -303,20 +361,35 @@ impl OutputPipeline {
         ctx: &mut RequestContext,
         env: &AttemptEnv<'_>,
         ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
-    ) -> Result<(), StepAbort> {
+    ) -> Result<bool, StepAbort> {
         let tail_utf8 = self
             .detokenizer
             .flush()
             .map_err(|e| StepAbort::Fatal(GatewayError::Internal(e.to_string())))?;
-        self.push_text(&tail_utf8, ctx, env, ready_tx).await?;
-        let tail_stop = self.stop_matcher.flush();
-        if !tail_stop.is_empty() {
-            let deltas = self.parser.push(&tail_stop);
-            emit_deltas(deltas, ctx, env, ready_tx, self.client_write_timeout).await?;
+        if self.push_text(&tail_utf8, ctx, env, ready_tx).await? {
+            flush_pending_logprobs(ctx, env, ready_tx, self.client_write_timeout).await?;
+            return Ok(true);
         }
         let tail_parsed = self.parser.finish();
-        emit_deltas(tail_parsed, ctx, env, ready_tx, self.client_write_timeout).await?;
-        flush_pending_logprobs(ctx, env, ready_tx, self.client_write_timeout).await
+        let (filtered, hit_stop) = self.filter_parsed(tail_parsed);
+        emit_deltas(filtered, ctx, env, ready_tx, self.client_write_timeout).await?;
+        if hit_stop {
+            flush_pending_logprobs(ctx, env, ready_tx, self.client_write_timeout).await?;
+            return Ok(true);
+        }
+        let tail_stop = self.stop_matcher.flush();
+        if !tail_stop.is_empty() {
+            emit_deltas(
+                vec![ParsedDelta::Content(tail_stop)],
+                ctx,
+                env,
+                ready_tx,
+                self.client_write_timeout,
+            )
+            .await?;
+        }
+        flush_pending_logprobs(ctx, env, ready_tx, self.client_write_timeout).await?;
+        Ok(false)
     }
 }
 
@@ -344,6 +417,18 @@ fn decode_single_token_text(
     Ok((token, bytes))
 }
 
+const LOGPROB_FINITE_FLOOR: f32 = -9999.0;
+
+fn sanitize_logprob(lp: f32) -> f32 {
+    if lp.is_finite() {
+        lp
+    } else if lp.is_sign_positive() {
+        0.0
+    } else {
+        LOGPROB_FINITE_FLOOR
+    }
+}
+
 fn append_token_logprobs(
     ctx: &mut RequestContext,
     raw: &[InferTokenLogprob],
@@ -353,6 +438,9 @@ fn append_token_logprobs(
         let (token, bytes) = decode_single_token_text(ctx, item.token_id)?;
         let mut top_logprobs = Vec::with_capacity(item.top_logprobs.len());
         for top in &item.top_logprobs {
+            if !top.logprob.is_finite() {
+                continue;
+            }
             let (t_str, t_bytes) = decode_single_token_text(ctx, top.token_id)?;
             top_logprobs.push(TopLogprobEntry {
                 token: t_str,
@@ -362,7 +450,7 @@ fn append_token_logprobs(
         }
         ctx.pending_logprobs.push(TokenLogprobEntry {
             token,
-            logprob: item.logprob,
+            logprob: sanitize_logprob(item.logprob),
             bytes,
             top_logprobs,
         });
@@ -461,11 +549,37 @@ struct AttemptEnv<'a> {
     tx: &'a mpsc::Sender<StreamEvent>,
 }
 
+fn validate_stop_token_ids(
+    stop_token_ids: &[TokenId],
+    vocab_size: Option<usize>,
+) -> Result<(), GatewayError> {
+    for &id in stop_token_ids {
+        if id < 0 {
+            return Err(GatewayError::InvalidRequest(format!(
+                "stop_token_ids contains negative token id {id}"
+            )));
+        }
+        if let Some(vs) = vocab_size {
+            if (id as usize) >= vs {
+                return Err(GatewayError::InvalidRequest(format!(
+                    "stop_token_id {id} is out of vocabulary range [0, {vs})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_context_budget(
     prompt_len: usize,
     max_ctx: usize,
     sampling: &mut crate::protocol::internal::SamplingParams,
 ) -> Result<(), GatewayError> {
+    if prompt_len == 0 {
+        return Err(GatewayError::InvalidRequest(
+            "encoded prompt must contain at least 1 token".into(),
+        ));
+    }
     if max_ctx == 0 {
         return Ok(());
     }
@@ -518,15 +632,30 @@ fn map_infer_error(instance_id: &str, err: InferError) -> StepAbort {
     }
 }
 
-fn deliver_error(
+async fn send_bounded_event(
+    tx: &mpsc::Sender<StreamEvent>,
+    ev: StreamEvent,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {}
+        _ = tokio::time::timeout(timeout, tx.send(ev)) => {}
+    }
+}
+
+async fn deliver_error(
     ready_tx: &mut Option<oneshot::Sender<Result<ResponseHeaderMeta, GatewayError>>>,
     tx: &mpsc::Sender<StreamEvent>,
     err: GatewayError,
+    timeout: Duration,
+    cancel: &CancellationToken,
 ) {
     if let Some(rtx) = ready_tx.take() {
         let _ = rtx.send(Err(err));
     } else {
-        let _ = tx.try_send(StreamEvent::Error(err));
+        send_bounded_event(tx, StreamEvent::Error(err), timeout, cancel).await;
     }
 }
 
@@ -618,10 +747,20 @@ async fn run_request_task(
                     200,
                     "none",
                 );
-                let _ = tx
-                    .send(StreamEvent::Usage { usage, header_meta })
-                    .await;
-                let _ = tx.send(StreamEvent::Finish(finish_reason)).await;
+                send_bounded_event(
+                    &tx,
+                    StreamEvent::Usage { usage, header_meta },
+                    config.client_write_timeout,
+                    &ctx.cancel_token,
+                )
+                .await;
+                send_bounded_event(
+                    &tx,
+                    StreamEvent::Finish(finish_reason),
+                    config.client_write_timeout,
+                    &ctx.cancel_token,
+                )
+                .await;
                 return;
             }
             Err(StepAbort::ClientDisconnected) => {
@@ -635,12 +774,16 @@ async fn run_request_task(
                 return;
             }
             Err(StepAbort::Retryable { instance_id, err }) => {
-                let decision = control.report_outcome(&instance_id, InstanceOutcome::RetryableError);
-                if !ctx.first_token_sent
+                let can_retry = !ctx.first_token_sent
                     && !ctx.cancel_token.is_cancelled()
-                    && decision == RetryDecision::Retry
-                    && attempt < config.max_retries
-                {
+                    && attempt < config.max_retries;
+                let outcome = if can_retry {
+                    InstanceOutcome::RetryableError
+                } else {
+                    InstanceOutcome::UpstreamFailureNoRetry
+                };
+                let decision = control.report_outcome(&instance_id, outcome);
+                if can_retry && decision == RetryDecision::Retry {
                     telemetry.record_pre_first_token_retry(
                         &ctx.logical_model,
                         &ctx.variant.weight_version,
@@ -655,7 +798,14 @@ async fn run_request_task(
                     err.status_code().as_u16(),
                     err.error_type(),
                 );
-                deliver_error(&mut ready_tx, &tx, err);
+                deliver_error(
+                    &mut ready_tx,
+                    &tx,
+                    err,
+                    config.client_write_timeout,
+                    &ctx.cancel_token,
+                )
+                .await;
                 return;
             }
             Err(StepAbort::Fatal(err)) => {
@@ -665,7 +815,14 @@ async fn run_request_task(
                     err.status_code().as_u16(),
                     err.error_type(),
                 );
-                deliver_error(&mut ready_tx, &tx, err);
+                deliver_error(
+                    &mut ready_tx,
+                    &tx,
+                    err,
+                    config.client_write_timeout,
+                    &ctx.cancel_token,
+                )
+                .await;
                 return;
             }
         }
@@ -719,7 +876,16 @@ async fn run_attempt(
             );
             return Ok(reason);
         }
-        StageOutcome::HandoffComplete(hint) => hint,
+        StageOutcome::HandoffComplete(hint) => {
+            env.control.record_completed_turn(
+                &ctx.variant,
+                &prefill_id,
+                ctx.prompt_token_ids.as_slice(),
+                &[],
+                &ctx.mm_spans,
+            );
+            hint
+        }
     };
 
     let handoff_started_at = Instant::now();
@@ -781,16 +947,39 @@ async fn run_stage(
         multimodal_items: ctx.multimodal_items.clone(),
         cache_ttl_tier: env.req.cache_ttl_tier,
     };
-    let mut stream = env
-        .client
-        .open_stream(&selected.grpc_addr, submit)
-        .await
-        .map_err(|e| map_infer_error(id, e))?;
+    let first_token_deadline = env
+        .deadline
+        .min(tokio::time::Instant::now() + env.config.first_token_timeout);
+    let open_deadline = if !ctx.first_token_sent {
+        first_token_deadline
+    } else {
+        env.deadline
+    };
+
+    let mut stream = tokio::select! {
+        biased;
+        _ = ctx.cancel_token.cancelled() => {
+            env.control.report_outcome(id, InstanceOutcome::Cancelled);
+            return Err(StepAbort::ClientDisconnected);
+        }
+        _ = env.tx.closed() => {
+            env.control.report_outcome(id, InstanceOutcome::Cancelled);
+            return Err(StepAbort::ClientDisconnected);
+        }
+        _ = tokio::time::sleep_until(open_deadline) => {
+            return Err(StepAbort::Retryable {
+                instance_id: id.clone(),
+                err: GatewayError::Timeout("upstream inference timed out before stream open".into()),
+            });
+        }
+        res = env.client.open_stream(&selected.grpc_addr, submit) => {
+            res.map_err(|e| map_infer_error(id, e))?
+        }
+    };
 
     loop {
         let next_deadline = if !ctx.first_token_sent {
-            env.deadline
-                .min(tokio::time::Instant::now() + env.config.first_token_timeout)
+            first_token_deadline
         } else {
             env.deadline
         };
@@ -840,25 +1029,22 @@ async fn run_stage(
                 if let Some(cu) = ev.cache_usage {
                     ctx.record_cache_usage(cu, env.req.cache_ttl_tier);
                 }
-                if !ev.token_logprobs.is_empty() {
-                    if ev.token_logprobs.len() != ev.new_token_ids.len() {
-                        env.control
-                            .report_outcome(id, InstanceOutcome::NonRetryableError);
-                        return Err(StepAbort::Fatal(GatewayError::UpstreamError(format!(
-                            "token_logprobs length ({}) != new_token_ids length ({})",
-                            ev.token_logprobs.len(),
-                            ev.new_token_ids.len()
-                        ))));
-                    }
-                    append_token_logprobs(ctx, &ev.token_logprobs)?;
+                if !ev.token_logprobs.is_empty()
+                    && ev.token_logprobs.len() != ev.new_token_ids.len()
+                {
+                    env.control
+                        .report_outcome(id, InstanceOutcome::NonRetryableError);
+                    return Err(StepAbort::Fatal(GatewayError::UpstreamError(format!(
+                        "token_logprobs length ({}) != new_token_ids length ({})",
+                        ev.token_logprobs.len(),
+                        ev.new_token_ids.len()
+                    ))));
                 }
                 if output
-                    .push_tokens(&ev.new_token_ids, ctx, env, ready_tx)
+                    .push_tokens(&ev.new_token_ids, &ev.token_logprobs, ctx, env, ready_tx)
                     .await?
                 {
                     stream.cancel();
-                    let tail = output.parser.finish();
-                    emit_deltas(tail, ctx, env, ready_tx, env.config.client_write_timeout).await?;
                     flush_pending_logprobs(ctx, env, ready_tx, env.config.client_write_timeout)
                         .await?;
                     env.control.report_outcome(id, InstanceOutcome::Success);
@@ -883,16 +1069,20 @@ async fn run_stage(
                             )))
                         }
                         InferCompletion::Finish(reason) => {
-                            output.flush_all(ctx, env, ready_tx).await?;
+                            let hit_stop = output.flush_all(ctx, env, ready_tx).await?;
                             env.control.report_outcome(id, InstanceOutcome::Success);
-                            let mapped = match reason {
-                                InferFinishReason::Eos if ctx.saw_tool_call => {
-                                    FinishReason::ToolCalls
+                            let mapped = if hit_stop {
+                                FinishReason::StopSequence
+                            } else {
+                                match reason {
+                                    InferFinishReason::Eos if ctx.saw_tool_call => {
+                                        FinishReason::ToolCalls
+                                    }
+                                    InferFinishReason::Eos => FinishReason::Eos,
+                                    InferFinishReason::Length => FinishReason::Length,
+                                    InferFinishReason::Cancelled => FinishReason::Cancelled,
+                                    InferFinishReason::Error => FinishReason::Error,
                                 }
-                                InferFinishReason::Eos => FinishReason::Eos,
-                                InferFinishReason::Length => FinishReason::Length,
-                                InferFinishReason::Cancelled => FinishReason::Cancelled,
-                                InferFinishReason::Error => FinishReason::Error,
                             };
                             Ok(StageOutcome::Finished(mapped))
                         }
@@ -1480,5 +1670,148 @@ mod tests {
         assert_eq!(cancelled.lock().unwrap().len(), 1);
         assert_eq!(control.active_permits.load(Ordering::SeqCst), 0);
         assert_eq!(control.total_active_loads(), 0);
+    }
+
+    #[tokio::test]
+    async fn audit_regression_open_stream_timeout_logprob_sanitize_and_post_parser_stop() {
+        // #35: Hung `open_stream` obeys `first_token_timeout` and releases permits/loads cleanly.
+        struct HangingOpenClient;
+        #[async_trait]
+        impl InferClient for HangingOpenClient {
+            async fn open_stream(
+                &self,
+                _addr: &str,
+                _submit: InferSubmit,
+            ) -> Result<InferStream, InferError> {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                unreachable!()
+            }
+        }
+
+        let control = Arc::new(FakeControl::new(DeploymentMode::Hybrid));
+        let runner = Arc::new(TextRunner::new(TextRunnerConfig::default()).unwrap());
+        let orch = PipelineOrchestrator::new(
+            control.clone(),
+            Arc::new(HangingOpenClient),
+            runner.clone(),
+            PipelineConfig {
+                first_token_timeout: Duration::from_millis(60),
+                max_retries: 0,
+                ..Default::default()
+            },
+        );
+        let err = orch
+            .start_inference(sample_chat_req(vec![]), CancellationToken::new())
+            .await
+            .err()
+            .expect("hung open_stream must fail with timeout");
+        assert!(matches!(err, GatewayError::Timeout(_)));
+        for _ in 0..20 {
+            if control.active_permits.load(Ordering::SeqCst) == 0
+                && control.total_active_loads() == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(control.active_permits.load(Ordering::SeqCst), 0);
+        assert_eq!(control.total_active_loads(), 0);
+
+        // #41 & #52: Stop sequence runs AFTER StreamParser (`"think"` does NOT match `<|close|>think<|sep|>`),
+        // post-stop `token_logprobs` are NOT leaked, and `-inf`/`NaN` logprobs never serialize as JSON `null`.
+        let control2 = Arc::new(FakeControl::new(DeploymentMode::Hybrid));
+        let client2 = Arc::new(MockInferClient {
+            handler: Box::new(|_addr, submit| {
+                let (tx, rx) = mpsc::channel(16);
+                let rid = submit.request_id.clone();
+                tokio::spawn(async move {
+                    // Think block + response containing `"ok STOP after"`.
+                    let t_open = text_to_tokens("reason<|close|>think<|sep|><|open|>response<|sep|>");
+                    let _ = tx
+                        .send(Ok(InferEvent {
+                            request_id: rid.clone(),
+                            new_token_ids: t_open,
+                            completion: None,
+                            cache_usage: None,
+                            token_logprobs: Vec::new(),
+                        }))
+                        .await;
+                    // Multi-token batch with `-inf` logprob + `STOP` + trailing `"X"` token.
+                    let toks = vec![b'o' as i32, b'k' as i32, b'!' as i32, b'X' as i32];
+                    let lps = vec![
+                        InferTokenLogprob {
+                            token_id: b'o' as i32,
+                            logprob: f32::NEG_INFINITY,
+                            top_logprobs: vec![
+                                crate::execution::transport::InferTopLogprob {
+                                    token_id: b'o' as i32,
+                                    logprob: -0.5,
+                                },
+                                crate::execution::transport::InferTopLogprob {
+                                    token_id: b'x' as i32,
+                                    logprob: f32::NEG_INFINITY,
+                                },
+                            ],
+                        },
+                        InferTokenLogprob {
+                            token_id: b'k' as i32,
+                            logprob: -0.2,
+                            top_logprobs: Vec::new(),
+                        },
+                        InferTokenLogprob {
+                            token_id: b'!' as i32,
+                            logprob: -0.1,
+                            top_logprobs: Vec::new(),
+                        },
+                        InferTokenLogprob {
+                            token_id: b'X' as i32,
+                            logprob: -0.3,
+                            top_logprobs: Vec::new(),
+                        },
+                    ];
+                    let _ = tx
+                        .send(Ok(InferEvent {
+                            request_id: rid.clone(),
+                            new_token_ids: toks,
+                            completion: Some(InferCompletion::Finish(InferFinishReason::Eos)),
+                            cache_usage: None,
+                            token_logprobs: lps,
+                        }))
+                        .await;
+                });
+                Ok(InferStream::from_mock(submit.request_id, rx, |_| {}))
+            }),
+        });
+        let orch2 = PipelineOrchestrator::new(
+            control2.clone(),
+            client2,
+            runner,
+            PipelineConfig::default(),
+        );
+        // Stop on `"think"` (must NOT trigger on `<|close|>think<|sep|>`) and `"!"` (must stop before `'X'`).
+        let mut req = sample_chat_req(vec!["think".into(), "!".into()]);
+        req.sampling.logprobs = Some(true);
+        let mut started = orch2
+            .start_inference(req, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut content = String::new();
+        let mut lps = Vec::new();
+        let mut finish = None;
+        while let Some(ev) = started.events.recv().await {
+            match ev {
+                StreamEvent::ContentDelta(c) => content.push_str(&c),
+                StreamEvent::LogprobsDelta(mut v) => lps.append(&mut v),
+                StreamEvent::Finish(f) => finish = Some(f),
+                _ => {}
+            }
+        }
+        assert_eq!(content, "ok", "stop 'think' must not hit XTML close tag; '!' must stop before 'X'");
+        assert_eq!(finish, Some(FinishReason::StopSequence));
+        assert_eq!(lps.len(), 2, "stop-triggering '!' and post-stop 'X' logprobs must not leak");
+        assert!(lps[0].logprob.is_finite(), "-inf chosen logprob must be clamped finite");
+        assert_eq!(lps[0].top_logprobs.len(), 1, "-inf top_logprob must be filtered out");
+        let serialized = serde_json::to_string(&lps).unwrap();
+        assert!(!serialized.contains("null"), "serialized logprobs must never contain JSON null");
     }
 }

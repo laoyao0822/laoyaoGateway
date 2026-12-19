@@ -14,8 +14,11 @@ pub fn apply_outcome(
     };
     match outcome {
         InstanceOutcome::Success => rt.record_success(),
-        InstanceOutcome::RetryableError => rt.record_retryable_failure(now_mono_ms, cfg),
-        InstanceOutcome::NonRetryableError => {}
-        InstanceOutcome::Cancelled => rt.release_cancelled_probe(),
+        InstanceOutcome::RetryableError | InstanceOutcome::UpstreamFailureNoRetry => {
+            rt.record_retryable_failure(now_mono_ms, cfg);
+        }
+        InstanceOutcome::NonRetryableError | InstanceOutcome::Cancelled => {
+            rt.release_cancelled_probe();
+        }
     }
 }

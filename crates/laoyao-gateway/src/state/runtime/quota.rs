@@ -106,14 +106,13 @@ impl QuotaStore {
         active_models: &HashSet<String>,
         active_variants: &HashSet<ModelVariant>,
     ) {
-        self.by_model
-            .write()
-            .unwrap()
-            .retain(|k, c| active_models.contains(k) || c.load(Ordering::Acquire) > 0);
-        self.by_variant
-            .write()
-            .unwrap()
-            .retain(|k, c| active_variants.contains(k) || c.load(Ordering::Acquire) > 0);
+        // Never evict a counter still held by a concurrent `try_acquire` or live `AdmissionPermit`.
+        self.by_model.write().unwrap().retain(|k, c| {
+            active_models.contains(k) || c.load(Ordering::Acquire) > 0 || Arc::strong_count(c) > 1
+        });
+        self.by_variant.write().unwrap().retain(|k, c| {
+            active_variants.contains(k) || c.load(Ordering::Acquire) > 0 || Arc::strong_count(c) > 1
+        });
     }
 }
 

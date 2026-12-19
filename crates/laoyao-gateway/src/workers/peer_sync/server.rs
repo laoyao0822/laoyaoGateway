@@ -9,6 +9,7 @@ use laoyao_proto::sync::v1::peer_sync_service_server::PeerSyncService;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::Stream;
+use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::state::{GatewayState, IngestOutcome};
@@ -19,6 +20,7 @@ pub struct PeerSyncServerImpl {
     state: Arc<GatewayState>,
     catchup_chunk_size: usize,
     catchup_timeout: Duration,
+    cancel: CancellationToken,
     /// Deduplicates concurrent gap catch-up tasks per origin peer.
     catchup_inflight: Arc<Mutex<HashSet<String>>>,
 }
@@ -28,11 +30,13 @@ impl PeerSyncServerImpl {
         state: Arc<GatewayState>,
         catchup_chunk_size: usize,
         catchup_timeout: Duration,
+        cancel: CancellationToken,
     ) -> Self {
         Self {
             state,
             catchup_chunk_size: catchup_chunk_size.max(1),
             catchup_timeout,
+            cancel,
             catchup_inflight: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -68,9 +72,18 @@ impl PeerSyncService for PeerSyncServerImpl {
         let chunk_size = self.catchup_chunk_size;
         let timeout = self.catchup_timeout;
         let inflight = self.catchup_inflight.clone();
+        let cancel = self.cancel.clone();
 
         tokio::spawn(async move {
-            while let Ok(Some(raw)) = inbound.message().await {
+            loop {
+                let raw = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    msg = inbound.message() => match msg {
+                        Ok(Some(raw)) => raw,
+                        Ok(None) | Err(_) => break,
+                    },
+                };
                 let batch = batch_from_wire(raw);
                 let outcome = state.sync.ingest_remote_batch(&batch, state.now());
                 let expected_next_seq = match outcome {
@@ -128,8 +141,14 @@ impl PeerSyncService for PeerSyncServerImpl {
                     acked_seq: batch.seq,
                     expected_next_seq,
                 };
-                if tx.send(Ok(ack)).await.is_err() {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = tx.send(Ok(ack)) => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });

@@ -6,11 +6,12 @@ use laoyao_gateway::control::ModelAssets;
 use laoyao_gateway::protocol::internal::{DeploymentMode, ModelVariant};
 use laoyao_gateway::state::{
     compute_prefix_checkpoints, compute_prefix_checkpoints_with_mm, AssetLoaderFn, AssetSpec,
-    CircuitAcquire, CircuitConfig, CircuitState, FullTopology, GatewayState, InferLoadPayload,
-    IngestOutcome, InstanceRole, InstanceSpec, InstanceStatus, LifecycleState, LogicalModelSpec,
-    ModelAssetStore, MultimodalSpanRef, PeerGateway, PeerLifecycle, PoolRole, PrefixConfig,
-    QuotaReject, RemoteMetrics, RingConfig, SessionConfig, StateClock, StateConfig, SyncConfig,
-    TopologyEvent,
+    CircuitAcquire, CircuitConfig, CircuitState, DeltaBatch, FullTopology, GatewayState,
+    InferLoadPayload, IngestOutcome, InstanceRole, InstanceRuntime, InstanceSpec, InstanceStatus,
+    LifecycleState, LogicalModelSpec, ModelAssetStore, MultimodalSpanRef, PeerGateway,
+    PeerLifecycle, PoolLoadView, PoolRole, PoolThresholds, PrefixConfig, QuotaReject,
+    RemoteMetrics, RequestTelemetry, RingConfig, SessionConfig, StateClock, StateConfig,
+    SyncConfig, SyncHub, TopologyEvent,
 };
 use laoyao_text::{ByteMockTokenizer, KimiK3Template, ModelTextAssets, ParserKind, TokenizerKind};
 
@@ -707,4 +708,114 @@ fn prefix_checkpoints_mix_multimodal_hashes_to_prevent_same_resolution_collision
     assert_ne!(cp_a[0].block_hash, cp_text[0].block_hash);
     assert_ne!(cp_a[0].block_hash, cp_b[0].block_hash);
     assert_ne!(cp_a[1].block_hash, cp_b[1].block_hash);
+}
+
+#[test]
+fn audit_regression_half_open_raii_guard_sync_cursor_weight_norm_and_telemetry_cap() {
+    // #36: Generation-tagged RAII `LoadGuard` releases HalfOpen probe on unhandled drop
+    // WITHOUT interfering with a subsequent probe's generation.
+    let clock = StateClock::manual(1_000, 1_000);
+    let rt = Arc::new(InstanceRuntime::new());
+    let cfg = CircuitConfig {
+        failure_threshold: 1,
+        open_duration_ms: 5_000,
+    };
+    rt.record_retryable_failure(clock.mono_now_ms(), &cfg);
+    assert_eq!(rt.circuit_state(), CircuitState::Open);
+    clock.advance_ms(5_000);
+
+    // Probe 1 claimed -> concurrent Probe 2 rejected -> Probe 1 drops without report_outcome -> slot freed!
+    let g1 = rt
+        .try_acquire_guarded(10, clock.mono_now_ms())
+        .expect("probe 1 must succeed after cooldown");
+    assert_eq!(rt.circuit_state(), CircuitState::HalfOpen);
+    assert!(rt.try_acquire_guarded(10, clock.mono_now_ms()).is_none());
+    drop(g1);
+
+    // Probe 2 now claims slot; even if Probe 2 explicitly releases early and Probe 3 claims,
+    // dropping Probe 2 later MUST NOT release Probe 3's active probe slot!
+    let g2 = rt
+        .try_acquire_guarded(10, clock.mono_now_ms())
+        .expect("probe 2 must succeed after g1 drop");
+    rt.release_cancelled_probe();
+    let g3 = rt
+        .try_acquire_guarded(10, clock.mono_now_ms())
+        .expect("probe 3 claims slot after explicit release");
+    drop(g2); // stale generation: must NOT disturb g3!
+    assert!(
+        rt.try_acquire_guarded(10, clock.mono_now_ms()).is_none(),
+        "dropping stale probe guard must not release active probe 3"
+    );
+    drop(g3);
+    assert!(
+        rt.try_acquire_guarded(10, clock.mono_now_ms()).is_some(),
+        "dropping active probe 3 must release slot"
+    );
+
+    // P2 #1: SyncHub advances past concurrently-seen out-of-order seqs on PullSnapshot heal
+    // and never rolls back to an older `boot_epoch`.
+    let hub = SyncHub::new("gw-b".into(), 10, SyncConfig::default());
+    let snap_clock = clock.now();
+    let mk_batch = |epoch: u64, seq: u64| DeltaBatch {
+        origin_node_id: "gw-a".into(),
+        boot_epoch: epoch,
+        seq,
+        records: Vec::new(),
+    };
+    assert!(matches!(
+        hub.ingest_remote_batch(&mk_batch(100, 1), snap_clock),
+        IngestOutcome::Applied { acked_seq: 1, .. }
+    ));
+    // Gap at seq 5 (expected 2), followed by concurrent live seqs 6..=8 while PullSnapshot runs.
+    assert!(matches!(
+        hub.ingest_remote_batch(&mk_batch(100, 5), snap_clock),
+        IngestOutcome::GapDetected { acked_seq: 5, expected_next_seq: 2 }
+    ));
+    let _ = hub.ingest_remote_batch(&mk_batch(100, 8), snap_clock);
+    // PullSnapshot completes passing old trigger `healed_seq = 5`: cursor must jump to `max(5, 8) = 8`!
+    hub.advance_peer_cursor("gw-a", 100, 5);
+    assert!(
+        matches!(
+            hub.ingest_remote_batch(&mk_batch(100, 9), snap_clock),
+            IngestOutcome::Applied { acked_seq: 9, .. }
+        ),
+        "seq 9 must apply directly without re-triggering GapDetected loop"
+    );
+    // Peer restarts at epoch 200; stale catchup for epoch 100 must NOT roll back epoch 200!
+    assert!(matches!(
+        hub.ingest_remote_batch(&mk_batch(200, 1), snap_clock),
+        IngestOutcome::Applied { peer_restarted: true, .. }
+    ));
+    hub.advance_peer_cursor("gw-a", 100, 99);
+    assert!(matches!(
+        hub.ingest_remote_batch(&mk_batch(200, 2), snap_clock),
+        IngestOutcome::Applied { acked_seq: 2, peer_restarted: false }
+    ));
+
+    // P2 #6: PoolLoadView::build normalizes load scores by instance weight.
+    let rt_light = InstanceRuntime::new();
+    let rt_heavy = InstanceRuntime::new();
+    rt_light.apply_remote_metrics(RemoteMetrics { running_reqs: 4, ..Default::default() }, clock.mono_now_ms());
+    rt_heavy.apply_remote_metrics(RemoteMetrics { running_reqs: 4, ..Default::default() }, clock.mono_now_ms());
+    let pv = PoolLoadView::build(
+        1,
+        [(&rt_light, 200u32), (&rt_heavy, 200u32)],
+        clock.mono_now_ms(),
+        &PoolThresholds::default(),
+    );
+    // 4 reqs * 100 = 400; weight 200 -> 400 * 100 / 200 = 200.
+    assert_eq!(pv.p25_load_score, 200);
+
+    // P2 #5: RequestTelemetry bounds total `(model, version)` series count.
+    let telemetry = RequestTelemetry::new();
+    for i in 0..400 {
+        telemetry.record_outcome(&format!("evil-model-{i}"), "v1", 404, "not_found");
+    }
+    let mut prom = String::new();
+    telemetry.render_prometheus(&mut prom);
+    assert!(prom.contains("model=\"_other\",version=\"_other\""));
+    assert!(
+        !prom.contains("evil-model-350"),
+        "series beyond cap must collapse into _other bucket"
+    );
 }

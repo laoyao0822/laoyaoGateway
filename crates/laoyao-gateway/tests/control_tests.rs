@@ -1297,3 +1297,122 @@ async fn reverse_dp_and_pp_prefix_pull_hints_select_deepest_healthy_kv_holder() 
         "stateless PrefixAware offload from overloaded p1 to idle p2 attaches P→P PrefixPull(p1)"
     );
 }
+
+#[tokio::test]
+async fn audit_regression_prefix_pull_no_self_poison_empty_transfer_and_no_retry_budget_waste() {
+    let clock = StateClock::manual(10_000, 10_000);
+    let state = make_state(clock.clone());
+    let v1 = make_variant("kimi", "v1");
+    let full = FullTopology {
+        routes: vec![LogicalModelSpec {
+            logical_model: "kimi".into(),
+            default_variant: v1.clone(),
+            weighted_variants: vec![(v1.clone(), 100)],
+            allow_explicit_version: true,
+            variant_assets: make_asset_map(&[v1.clone()]),
+            created: 1,
+        }],
+        instances: vec![
+            make_spec("p1", "10.0.0.1:5000", Some(""), InstanceRole::Prefill, v1.clone()),
+            make_spec(
+                "p2",
+                "10.0.0.2:5000",
+                Some("10.0.0.2:50051"),
+                InstanceRole::Prefill,
+                v1.clone(),
+            ),
+        ],
+        peers: Vec::new(),
+    };
+    state.replace_topology(1, full).await;
+    state.set_ready();
+    let now = clock.mono_now_ms();
+    state.runtime.instances.get("p1").unwrap().apply_remote_metrics(RemoteMetrics::default(), now);
+    state.runtime.instances.get("p2").unwrap().apply_remote_metrics(RemoteMetrics::default(), now);
+    state.refresh_pool_views();
+
+    let cfg = ControlConfig {
+        resilience: ResilienceConfig {
+            circuit: CircuitConfig { failure_threshold: 2, open_duration_ms: 5_000 },
+            retry_budget: RetryBudgetConfig {
+                enabled: true,
+                window_ms: 10_000,
+                max_retry_ratio_pct: 10,
+                min_retries_per_window: 1,
+            },
+        },
+        ..Default::default()
+    };
+    let control = GatewayControlPlane::new(state.clone(), cfg);
+
+    // #50a: Selecting p1 without completing Prefill must NOT record checkpoints on p1,
+    // so retrying with `excluded = [p1]` selects p2 with NO self-poisoned PrefixPull(p1).
+    let long_prompt: Vec<i32> = (1..=300).collect();
+    let first = control
+        .select_prefill("kimi", &v1, None, &long_prompt, &[], &["p2".into()])
+        .await
+        .unwrap();
+    assert_eq!(first.instance_id, "p1");
+    drop(first);
+
+    // Even if p2 explicitly owns a prefix, excluding p2 must prevent PrefixPull from pointing to excluded p2.
+    control.record_completed_turn(&v1, "p2", &long_prompt, &[], &[]);
+    let retry_sel = control
+        .select_prefill("kimi", &v1, None, &long_prompt, &[], &["p2".into()])
+        .await
+        .unwrap();
+    assert_eq!(retry_sel.instance_id, "p1");
+    assert!(
+        retry_sel.remote_kv_hint.is_none(),
+        "resolve_prefix_pull_hint must never hint an excluded instance"
+    );
+    drop(retry_sel);
+
+    // #50b: Empty `transfer_addr: Some("")` on session migration source must produce `None`, not `PrefixPull("")`.
+    let sess = control
+        .select_prefill("kimi", &v1, Some("s-empty-addr"), &[1, 2, 3], &[], &["p2".into()])
+        .await
+        .unwrap();
+    assert_eq!(sess.instance_id, "p1");
+    drop(sess);
+    clock.advance_ms(30_000);
+    state.runtime.instances.get("p1").unwrap().apply_remote_metrics(
+        RemoteMetrics { running_reqs: 40, kv_cache_usage_bps: 9_600, ..Default::default() },
+        clock.mono_now_ms(),
+    );
+    state.runtime.instances.get("p2").unwrap().apply_remote_metrics(
+        RemoteMetrics::default(),
+        clock.mono_now_ms(),
+    );
+    state.refresh_pool_views();
+    let migrated = control
+        .select_prefill("kimi", &v1, Some("s-empty-addr"), &[1, 2, 3], &[], &[])
+        .await
+        .unwrap();
+    assert_eq!(migrated.instance_id, "p2");
+    assert!(
+        migrated.remote_kv_hint.is_none(),
+        "empty transfer_addr must not emit PrefixPull(\"\")"
+    );
+
+    // P2 #4: `UpstreamFailureNoRetry` trips circuit breaker WITHOUT consuming retry budget!
+    assert_eq!(
+        control.report_outcome("p1", InstanceOutcome::UpstreamFailureNoRetry),
+        RetryDecision::Stop
+    );
+    assert_eq!(
+        control.report_outcome("p1", InstanceOutcome::UpstreamFailureNoRetry),
+        RetryDecision::Stop
+    );
+    assert_eq!(
+        state.runtime.instances.get("p1").unwrap().circuit_state(),
+        CircuitState::Open,
+        "UpstreamFailureNoRetry must still trip circuit breaker"
+    );
+    // The 1 retry budget slot must still be intact for an eligible pre-first-token retry!
+    assert_eq!(
+        control.report_outcome("p2", InstanceOutcome::RetryableError),
+        RetryDecision::Retry,
+        "UpstreamFailureNoRetry must not have consumed retry budget"
+    );
+}

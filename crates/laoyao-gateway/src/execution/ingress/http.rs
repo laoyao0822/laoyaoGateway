@@ -126,16 +126,12 @@ fn convert_messages(raw: Vec<OpenAiChatMessage>) -> Result<Vec<ChatMessage>, Gat
         .collect()
 }
 
-fn record_ingress_error(
-    state: &IngressState,
-    model: &str,
-    headers: &HeaderMap,
-    err: GatewayError,
-) -> Response {
-    let version = header_str(headers, "x-model-version").unwrap_or_else(|| "unknown".into());
+fn record_ingress_error(state: &IngressState, err: GatewayError) -> Response {
+    // Use fixed labels before admission so untrusted `model`/`X-Model-Version` inputs
+    // cannot cause unbounded telemetry map growth.
     state.orchestrator.telemetry().record_outcome(
-        model,
-        &version,
+        "_unadmitted",
+        "_unknown",
         err.status_code().as_u16(),
         err.error_type(),
     );
@@ -161,11 +157,11 @@ async fn dispatch_inference(
 
     let cache_ttl_tier = match common.resolve_cache_ttl_tier() {
         Ok(t) => t,
-        Err(err) => return record_ingress_error(&state, &model, &headers, err),
+        Err(err) => return record_ingress_error(&state, err),
     };
     let response_format = match common.response_format.take().map(|r| r.into_internal()).transpose() {
         Ok(rf) => rf,
-        Err(err) => return record_ingress_error(&state, &model, &headers, err),
+        Err(err) => return record_ingress_error(&state, err),
     };
     let (mut logprobs, top_logprobs) = match common.logprobs.take() {
         Some(lp) => lp.into_flags(common.top_logprobs),
@@ -200,7 +196,7 @@ async fn dispatch_inference(
         RequestInput::Prompt(_) => &[],
     };
     if let Err(err) = sampling.validate(tools_slice) {
-        return record_ingress_error(&state, &model, &headers, err);
+        return record_ingress_error(&state, err);
     }
 
     if let RequestInput::Chat {
@@ -273,22 +269,20 @@ async fn handle_chat_completions(
     if body.model.trim().is_empty() || body.messages.is_empty() {
         return record_ingress_error(
             &state,
-            body.model.trim(),
-            &headers,
             GatewayError::InvalidRequest("model and messages must be non-empty".into()),
         );
     }
     let thinking = match body.resolve_thinking_override() {
         Ok(t) => t,
-        Err(err) => return record_ingress_error(&state, &body.model, &headers, err),
+        Err(err) => return record_ingress_error(&state, err),
     };
     let tool_choice = match body.tool_choice.map(|tc| tc.into_internal()).transpose() {
         Ok(tc) => tc,
-        Err(err) => return record_ingress_error(&state, &body.model, &headers, err),
+        Err(err) => return record_ingress_error(&state, err),
     };
     let messages = match convert_messages(body.messages) {
         Ok(m) => m,
-        Err(err) => return record_ingress_error(&state, &body.model, &headers, err),
+        Err(err) => return record_ingress_error(&state, err),
     };
     let input = RequestInput::Chat {
         messages,
@@ -318,9 +312,13 @@ async fn handle_completions(
     if body.model.trim().is_empty() {
         return record_ingress_error(
             &state,
-            "",
-            &headers,
             GatewayError::InvalidRequest("model must be non-empty".into()),
+        );
+    }
+    if body.prompt.is_empty() {
+        return record_ingress_error(
+            &state,
+            GatewayError::InvalidRequest("prompt must be non-empty".into()),
         );
     }
     dispatch_inference(

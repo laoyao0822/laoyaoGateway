@@ -7,7 +7,7 @@ const TOOL_END: &str = "</tool_call>";
 
 enum Phase {
     DetectThink,
-    InThink,
+    InThink { at_start: bool },
     Content,
     InTool,
 }
@@ -25,7 +25,7 @@ impl ThinkTagStreamParser {
     pub fn new(force_reasoning: bool) -> Self {
         Self {
             phase: if force_reasoning {
-                Phase::InThink
+                Phase::InThink { at_start: true }
             } else {
                 Phase::DetectThink
             },
@@ -91,7 +91,7 @@ impl StreamParser for ThinkTagStreamParser {
                             out.push(ParsedDelta::Content(self.buf[..start_idx].to_string()));
                         }
                         self.buf.drain(..start_idx + THINK_START.len());
-                        self.phase = Phase::InThink;
+                        self.phase = Phase::InThink { at_start: false };
                         continue;
                     }
                     if THINK_START.starts_with(&self.buf) {
@@ -99,7 +99,20 @@ impl StreamParser for ThinkTagStreamParser {
                     }
                     self.phase = Phase::Content;
                 }
-                Phase::InThink => {
+                Phase::InThink { ref mut at_start } => {
+                    if *at_start {
+                        let lead = self.buf.len() - self.buf.trim_start().len();
+                        let rest = &self.buf[lead..];
+                        if rest.starts_with(THINK_START) {
+                            self.buf.drain(..lead + THINK_START.len());
+                            *at_start = false;
+                            continue;
+                        }
+                        if rest.is_empty() || THINK_START.starts_with(rest) {
+                            break;
+                        }
+                        *at_start = false;
+                    }
                     if let Some(end_idx) = self.buf.find(THINK_END) {
                         if end_idx > 0 {
                             out.push(ParsedDelta::Reasoning(self.buf[..end_idx].to_string()));
@@ -150,7 +163,11 @@ impl StreamParser for ThinkTagStreamParser {
         }
         if !self.buf.is_empty() {
             let tail = std::mem::take(&mut self.buf);
-            out.push(if matches!(self.phase, Phase::InThink) {
+            if matches!(self.phase, Phase::InThink { at_start: true }) && tail.trim() == THINK_START
+            {
+                return out;
+            }
+            out.push(if matches!(self.phase, Phase::InThink { .. }) {
                 ParsedDelta::Reasoning(tail)
             } else {
                 ParsedDelta::Content(tail)

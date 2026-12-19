@@ -651,7 +651,7 @@ async fn e2e_text_completions_bypass_chat_xtml_parser() {
     ));
 
     let app = build_router(Arc::new(IngressState {
-        orchestrator: orch,
+        orchestrator: orch.clone(),
         auth: Arc::new(ApiKeyAuth::disabled()),
         config: IngressConfig::default(),
     }));
@@ -749,7 +749,7 @@ async fn e2e_real_tcp_client_disconnect_propagates_cancel_to_grpc_backend() {
     ));
 
     let app = build_router(Arc::new(IngressState {
-        orchestrator: orch,
+        orchestrator: orch.clone(),
         auth: Arc::new(ApiKeyAuth::disabled()),
         config: IngressConfig::default(),
     }));
@@ -1195,7 +1195,7 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
             .with_telemetry(gw_state.telemetry.clone()),
     );
     let app = build_router(Arc::new(IngressState {
-        orchestrator: orch,
+        orchestrator: orch.clone(),
         auth: Arc::new(ApiKeyAuth::disabled()),
         config: IngressConfig::default(),
     }));
@@ -1557,4 +1557,96 @@ async fn e2e_production_launch_p0_and_p1_contracts() {
     assert!(prom.contains("laoyao_gateway_requests_total{model=\"kimi-k3.1-pro\",version=\"v1\",status_code=\"200\",error_type=\"none\"} 2"));
     assert!(prom.contains("status_code=\"400\",error_type=\"invalid_request_error\""));
     assert!(prom.contains("status_code=\"502\",error_type=\"upstream_error\""));
+
+    // 7. Audit regression checks (#44, #51, P2 #7/#8/#9):
+    //    - Uppercase `BEARER ` auth accepted;
+    //    - Negative `stop_token_ids`, empty `/v1/completions` prompt, `tool_choice=required` with empty tools,
+    //      and invalid `reasoning_effort: "disabled"` all fail fast with HTTP 400;
+    //    - `/v1/completions` `logprobs: 0` succeeds (HTTP 200, not falsely rejected 400).
+    let auth_app = build_router(Arc::new(IngressState {
+        orchestrator: orch.clone(),
+        auth: Arc::new(ApiKeyAuth::from_keys(vec!["k-upper".into()])),
+        config: IngressConfig::default(),
+    }));
+    let upper_resp = auth_app
+        .clone()
+        .oneshot(
+            Request::get("/v1/models")
+                .header("Authorization", "BEARER k-upper")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upper_resp.status(), StatusCode::OK, "case-insensitive BEARER auth must pass");
+
+    for (path, body_val, desc) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "kimi-k3.1-pro",
+                "stop_token_ids": [-1],
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            "negative stop_token_ids",
+        ),
+        (
+            "/v1/completions",
+            json!({
+                "model": "kimi-k3.1-pro",
+                "prompt": ""
+            }),
+            "empty completions prompt",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "kimi-k3.1-pro",
+                "tool_choice": "required",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            "tool_choice=required without tools",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "kimi-k3.1-pro",
+                "reasoning_effort": "disabled",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            "invalid reasoning_effort='disabled'",
+        ),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body_val.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{desc} must fail fast with 400");
+    }
+
+    // `/v1/completions` with `logprobs: 0` must be accepted (HTTP 200), not rejected 400.
+    let lp0_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/completions")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "kimi-k3.1-pro",
+                        "prompt": "hello",
+                        "logprobs": 0
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lp0_resp.status(), StatusCode::OK, "completions logprobs: 0 must return 200");
 }

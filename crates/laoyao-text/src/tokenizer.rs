@@ -107,6 +107,12 @@ pub trait TokenizerBackend: Send + Sync {
     ) -> Result<Vec<u8>, TextError> {
         Ok(self.decode(token_ids, skip_special_tokens)?.into_bytes())
     }
+
+    /// Total vocabulary size (including added/special tokens) when known, used to validate
+    /// user-supplied `stop_token_ids` before dispatching to the inference engine.
+    fn vocab_size(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Tiktoken BPE tokenizer backend (supports Kimi K2 / K3 / K3.1 Pro `tiktoken.model`).
@@ -116,6 +122,7 @@ pub struct TiktokenBackend {
     skip_special_ids: FxHashSet<u32>,
     /// Mapping from special token id -> bytes for fast exact decoding.
     special_id_bytes: HashMap<u32, Vec<u8>>,
+    vocab_size: usize,
 }
 
 impl TiktokenBackend {
@@ -177,6 +184,14 @@ impl TiktokenBackend {
             register(info.id as u32, info.content.clone(), info.special);
         }
 
+        let max_id = special_id_bytes
+            .keys()
+            .copied()
+            .max()
+            .map(|m| m as usize + 1)
+            .unwrap_or(0)
+            .max(num_base_tokens as usize + num_reserved_special_tokens);
+
         let bpe = CoreBPE::new(encoder, special_tokens, pat_str)
             .map_err(|e| TextError::Tokenizer(format!("failed to build CoreBPE: {e}")))?;
 
@@ -184,6 +199,7 @@ impl TiktokenBackend {
             bpe,
             skip_special_ids,
             special_id_bytes,
+            vocab_size: max_id,
         })
     }
 }
@@ -232,26 +248,132 @@ impl TokenizerBackend for TiktokenBackend {
     fn decode(&self, token_ids: &[i32], skip_special_tokens: bool) -> Result<String, TextError> {
         Ok(String::from_utf8_lossy(&self.decode_bytes(token_ids, skip_special_tokens)?).into_owned())
     }
+
+    fn vocab_size(&self) -> Option<usize> {
+        Some(self.vocab_size)
+    }
+}
+
+const GPT2_CHAR_TO_BYTE: [Option<u8>; 324] = build_gpt2_char_to_byte();
+
+const fn build_gpt2_char_to_byte() -> [Option<u8>; 324] {
+    let mut table = [None; 324];
+    let mut next_cp = 256usize;
+    let mut b = 0usize;
+    while b < 256 {
+        let direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        if direct {
+            table[b] = Some(b as u8);
+        } else {
+            table[next_cp] = Some(b as u8);
+            next_cp += 1;
+        }
+        b += 1;
+    }
+    table
+}
+
+fn decoder_flags(decoder: Option<&tokenizers::DecoderWrapper>) -> (bool, bool) {
+    use tokenizers::DecoderWrapper;
+    match decoder {
+        None => (false, false),
+        Some(DecoderWrapper::ByteLevel(_)) => (true, false),
+        Some(DecoderWrapper::ByteFallback(_)) => (false, true),
+        Some(DecoderWrapper::Sequence(seq)) => seq.get_decoders().iter().fold(
+            (false, false),
+            |(bl, bf), child| {
+                let (c_bl, c_bf) = decoder_flags(Some(child));
+                (bl || c_bl, bf || c_bf)
+            },
+        ),
+        Some(_) => (false, false),
+    }
 }
 
 /// HuggingFace `tokenizer.json` backend (Qwen, DeepSeek, Llama, Mistral, etc.).
 pub struct HfTokenizerBackend {
-    inner: tokenizers::Tokenizer,
+    /// Recognizes special tokens in control segments (`encode_special_tokens = false`).
+    with_specials: tokenizers::Tokenizer,
+    /// Encodes literal special-token strings as ordinary BPE text (`encode_special_tokens = true`).
+    ordinary: tokenizers::Tokenizer,
+    added_ids: FxHashSet<u32>,
+    special_ids: FxHashSet<u32>,
+    uses_byte_level: bool,
+    uses_byte_fallback: bool,
 }
 
 impl HfTokenizerBackend {
     pub fn from_file(path: &Path) -> Result<Self, TextError> {
-        let inner = tokenizers::Tokenizer::from_file(path)
+        let with_specials = tokenizers::Tokenizer::from_file(path)
             .map_err(|e| TextError::Tokenizer(format!("failed to load {}: {e}", path.display())))?;
-        Ok(Self { inner })
+        Ok(Self::from_tokenizer(with_specials))
+    }
+
+    pub fn from_tokenizer(mut with_specials: tokenizers::Tokenizer) -> Self {
+        with_specials.set_encode_special_tokens(false);
+        let mut ordinary = with_specials.clone();
+        ordinary.set_encode_special_tokens(true);
+
+        let mut added_ids = FxHashSet::default();
+        let mut special_ids = FxHashSet::default();
+        for (id, tok) in with_specials.get_added_tokens_decoder() {
+            added_ids.insert(id);
+            if tok.special {
+                special_ids.insert(id);
+            }
+        }
+        let (uses_byte_level, uses_byte_fallback) = decoder_flags(with_specials.get_decoder());
+
+        Self {
+            with_specials,
+            ordinary,
+            added_ids,
+            special_ids,
+            uses_byte_level,
+            uses_byte_fallback,
+        }
+    }
+
+    fn decode_single_raw_bytes(&self, uid: u32, skip_special_tokens: bool) -> Option<Vec<u8>> {
+        if skip_special_tokens && self.special_ids.contains(&uid) {
+            return Some(Vec::new());
+        }
+        let tok = self.with_specials.id_to_token(uid)?;
+        if self.added_ids.contains(&uid) {
+            return Some(tok.into_bytes());
+        }
+        if self.uses_byte_level {
+            let mut out = Vec::with_capacity(tok.len());
+            for ch in tok.chars() {
+                let byte = GPT2_CHAR_TO_BYTE.get(ch as usize).copied().flatten()?;
+                out.push(byte);
+            }
+            return Some(out);
+        }
+        if self.uses_byte_fallback
+            && tok.len() == 6
+            && tok.starts_with("<0x")
+            && tok.ends_with('>')
+        {
+            if let Ok(byte) = u8::from_str_radix(&tok[3..5], 16) {
+                return Some(vec![byte]);
+            }
+        }
+        None
     }
 }
 
 impl TokenizerBackend for HfTokenizerBackend {
     fn encode(&self, text: &str, allow_special: bool) -> Result<Vec<i32>, TextError> {
-        let enc = self
-            .inner
-            .encode(text, allow_special)
+        let tok = if allow_special {
+            &self.with_specials
+        } else {
+            &self.ordinary
+        };
+        // Always disable post-processor `add_special_tokens` (BOS/EOS are owned by templates);
+        // `allow_special` strictly controls whether special tokens inside `text` are split.
+        let enc = tok
+            .encode(text, false)
             .map_err(|e| TextError::Tokenizer(e.to_string()))?;
         Ok(enc.get_ids().iter().map(|&id| id as i32).collect())
     }
@@ -262,9 +384,28 @@ impl TokenizerBackend for HfTokenizerBackend {
             .filter(|&&id| id >= 0)
             .map(|&id| id as u32)
             .collect();
-        self.inner
+        self.with_specials
             .decode(&ids, skip_special_tokens)
             .map_err(|e| TextError::Tokenizer(e.to_string()))
+    }
+
+    fn decode_bytes(
+        &self,
+        token_ids: &[i32],
+        skip_special_tokens: bool,
+    ) -> Result<Vec<u8>, TextError> {
+        if token_ids.len() == 1 && token_ids[0] >= 0 {
+            if let Some(bytes) =
+                self.decode_single_raw_bytes(token_ids[0] as u32, skip_special_tokens)
+            {
+                return Ok(bytes);
+            }
+        }
+        Ok(self.decode(token_ids, skip_special_tokens)?.into_bytes())
+    }
+
+    fn vocab_size(&self) -> Option<usize> {
+        Some(self.with_specials.get_vocab_size(true))
     }
 }
 

@@ -112,8 +112,8 @@ pub struct ResponseHeaderMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageSource {
-    /// Decoded image bytes from inline `data:<mime>;base64,...` URI.
-    InlineBytes(Vec<u8>),
+    /// Raw base64 payload from inline `data:<mime>;base64,...` URI (decoded on the Rayon CPU pool).
+    InlineBase64(String),
     /// Remote HTTP(S) image URL to be fetched with concurrency & size caps.
     Url(String),
 }
@@ -208,6 +208,11 @@ impl SamplingParams {
                 "max_tokens must be >= 1".into(),
             ));
         }
+        if let Some(&bad_id) = self.stop_token_ids.iter().find(|&&id| id < 0) {
+            return Err(GatewayError::InvalidRequest(format!(
+                "stop_token_ids contains negative token id {bad_id}"
+            )));
+        }
         if let Some(t) = self.temperature {
             if !t.is_finite() || t < 0.0 {
                 return Err(GatewayError::InvalidRequest(
@@ -268,13 +273,25 @@ impl SamplingParams {
                 ));
             }
         }
-        if let Some(ToolChoice::Function { ref name }) = self.tool_choice {
-            if name.trim().is_empty() {
-                return Err(GatewayError::InvalidRequest(
-                    "tool_choice.function.name must be non-empty".into(),
-                ));
+        match self.tool_choice.as_ref() {
+            Some(ToolChoice::Required) => {
+                if tools.is_empty() {
+                    return Err(GatewayError::InvalidRequest(
+                        "tool_choice='required' requires a non-empty tools list".into(),
+                    ));
+                }
             }
-            if !tools.is_empty() {
+            Some(ToolChoice::Function { name }) => {
+                if name.trim().is_empty() {
+                    return Err(GatewayError::InvalidRequest(
+                        "tool_choice.function.name must be non-empty".into(),
+                    ));
+                }
+                if tools.is_empty() {
+                    return Err(GatewayError::InvalidRequest(format!(
+                        "tool_choice function '{name}' requires a non-empty tools list"
+                    )));
+                }
                 let exists = tools.iter().any(|t| {
                     t.get("function")
                         .unwrap_or(t)
@@ -288,6 +305,7 @@ impl SamplingParams {
                     )));
                 }
             }
+            _ => {}
         }
         let structured_json_rf = matches!(
             self.response_format,

@@ -218,12 +218,26 @@ fn fill_transparent_bg(
     Ok(rgb)
 }
 
+/// Bounded image decode limits to block PNG/WebP decompression bombs before pixel allocation.
+const MAX_DECODED_IMAGE_WIDTH: u32 = 8_192;
+const MAX_DECODED_IMAGE_HEIGHT: u32 = 8_192;
+const MAX_DECODED_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Decode raw image bytes (PNG/JPEG/WebP/GIF/BMP) and build a `KimiK3VisionPatches` wire payload.
 pub fn preprocess_kimi_k3_image(
     raw_bytes: &[u8],
     cfg: &VisionConfig,
 ) -> Result<PreparedImage, TextError> {
-    let mut img = image::load_from_memory(raw_bytes)
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODED_IMAGE_WIDTH);
+    limits.max_image_height = Some(MAX_DECODED_IMAGE_HEIGHT);
+    limits.max_alloc = Some(MAX_DECODED_IMAGE_ALLOC_BYTES);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .map_err(|e| TextError::Vision(format!("failed to detect image format: {e}")))?;
+    reader.limits(limits);
+    let mut img = reader
+        .decode()
         .map_err(|e| TextError::Vision(format!("failed to decode image: {e}")))?;
     let fill_before = cfg.transparent_bg_fill_stage == "before_resize";
     if fill_before {

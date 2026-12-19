@@ -69,6 +69,10 @@ impl EtcdTopologySource {
         format!("{}/gateways/{}", self.base_prefix(), self.node_id)
     }
 
+    fn rpc_timeout(&self) -> Duration {
+        Duration::from_millis(self.cfg.connect_timeout_ms.max(1_000))
+    }
+
     async fn connect(&self) -> Result<Client, String> {
         let opts = ConnectOptions::new()
             .with_connect_timeout(Duration::from_millis(self.cfg.connect_timeout_ms))
@@ -232,6 +236,7 @@ impl EtcdTopologySource {
             .await
             .map_err(|e| format!("etcd lease_keep_alive failed: {e}"))?;
         let ka_interval = Duration::from_secs((self.cfg.lease_ttl_secs as u64 / 3).max(1));
+        let ka_rpc_timeout = self.rpc_timeout().min(ka_interval.max(Duration::from_secs(2)));
         let ka_cancel = session_cancel.clone();
         let (err_tx, mut err_rx) = mpsc::channel::<String>(4);
         let ka_err_tx = err_tx.clone();
@@ -241,18 +246,29 @@ impl EtcdTopologySource {
                 tokio::select! {
                     _ = ka_cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        if let Err(e) = keeper.keep_alive().await {
-                            let _ = ka_err_tx.try_send(format!("lease keepalive send: {e}"));
-                            break;
+                        match tokio::time::timeout(ka_rpc_timeout, keeper.keep_alive()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                let _ = ka_err_tx.try_send(format!("lease keepalive send: {e}"));
+                                break;
+                            }
+                            Err(_) => {
+                                let _ = ka_err_tx.try_send("lease keepalive send timed out".into());
+                                break;
+                            }
                         }
-                        match ka_stream.message().await {
-                            Ok(Some(resp)) if resp.ttl() > 0 => {}
-                            Ok(_) => {
+                        match tokio::time::timeout(ka_rpc_timeout, ka_stream.message()).await {
+                            Ok(Ok(Some(resp))) if resp.ttl() > 0 => {}
+                            Ok(Ok(_)) => {
                                 let _ = ka_err_tx.try_send("etcd lease expired".into());
                                 break;
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 let _ = ka_err_tx.try_send(format!("lease keepalive recv: {e}"));
+                                break;
+                            }
+                            Err(_) => {
+                                let _ = ka_err_tx.try_send("lease keepalive recv timed out".into());
                                 break;
                             }
                         }
@@ -409,8 +425,9 @@ impl TopologySource for EtcdTopologySource {
         if lease_id == 0 {
             return;
         }
-        if let Ok(mut client) = self.connect().await {
-            let _ = client.lease_revoke(lease_id).await;
+        let timeout = self.rpc_timeout();
+        if let Ok(Ok(mut client)) = tokio::time::timeout(timeout, self.connect()).await {
+            let _ = tokio::time::timeout(timeout, client.lease_revoke(lease_id)).await;
         }
     }
 }

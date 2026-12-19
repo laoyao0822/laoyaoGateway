@@ -25,6 +25,9 @@ use crate::state::runtime::RuntimeStore;
 /// and lock-free `ArcSwap<ClusterSnapshot>` publication.
 pub struct TopologyStore {
     draft: Mutex<TopologyDraft>,
+    /// Short synchronous critical section serializing `runtimes.get_or_create` + `snapshot.store`
+    /// against `GatewayState::gc_stale` so hot-reloaded instances are never evicted concurrently.
+    publish_lock: std::sync::Mutex<()>,
     snapshot: ArcSwap<ClusterSnapshot>,
     assets: ModelAssetStore,
 }
@@ -43,6 +46,7 @@ impl TopologyStore {
     pub fn with_asset_store(assets: ModelAssetStore) -> Self {
         Self {
             draft: Mutex::new(TopologyDraft::default()),
+            publish_lock: std::sync::Mutex::new(()),
             snapshot: ArcSwap::from_pointee(ClusterSnapshot::default()),
             assets,
         }
@@ -50,6 +54,13 @@ impl TopologyStore {
 
     pub fn snapshot(&self) -> Arc<ClusterSnapshot> {
         self.snapshot.load_full()
+    }
+
+    /// Run a short synchronous operation (such as `gc_stale`) serialized against topology publication.
+    pub fn with_publish_lock<R>(&self, f: impl FnOnce(&ClusterSnapshot) -> R) -> R {
+        let _guard = self.publish_lock.lock().unwrap();
+        let snap = self.snapshot.load_full();
+        f(&snap)
     }
 
     pub fn assets(&self) -> &ModelAssetStore {
@@ -131,7 +142,9 @@ impl TopologyStore {
             }
         }
 
-        // 3. Build `all_instances` (Serving + Draining) and per-variant `Serving`-only pools.
+        // 3. Build `all_instances` (Serving + Draining) and per-variant `Serving`-only pools
+        // under `publish_lock` so concurrent `gc_stale` never evicts newly created `InstanceRuntime`s.
+        let _pub_guard = self.publish_lock.lock().unwrap();
         let mut all_instances: Vec<InstanceEntry> = Vec::new();
         let mut prefills_by_v: HashMap<ModelVariant, Vec<InstanceEntry>> = HashMap::new();
         let mut decodes_by_v: HashMap<ModelVariant, Vec<InstanceEntry>> = HashMap::new();

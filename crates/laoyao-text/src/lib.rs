@@ -307,18 +307,46 @@ mod tests {
 
     #[test]
     fn kimi_k3_parser_handles_skipped_think_and_tools_inside_think() {
-        // Skipped think: bare answer closed with RESPONSE_CLOSE
-        let mut p1 = create_stream_parser(ParserKind::KimiK3, true);
+        // Skipped think (full chunk before any reasoning emitted): routed cleanly to content with zero reasoning.
+        let mut p1_full = create_stream_parser(ParserKind::KimiK3, true);
         let text = format!("The TTL is 20 minutes.{RESPONSE_CLOSE}{MESSAGE_CLOSE}");
-        let mut content = String::new();
+        let mut full_reasoning = String::new();
+        let mut full_content = String::new();
+        for d in p1_full.push(&text).into_iter().chain(p1_full.finish()) {
+            match d {
+                ParsedDelta::Reasoning(r) => full_reasoning.push_str(&r),
+                ParsedDelta::Content(c) => full_content.push_str(&c),
+                ParsedDelta::ToolCall(_) => {}
+            }
+        }
+        assert!(full_reasoning.is_empty());
+        assert_eq!(full_content, "The TTL is 20 minutes.");
+
+        // #38: 1-char streaming skipped think must NEVER duplicate already-emitted reasoning into content.
+        let mut p1_stream = create_stream_parser(ParserKind::KimiK3, true);
+        let mut streamed_reasoning = String::new();
+        let mut streamed_content = String::new();
         for ch in text.chars() {
-            for d in p1.push(&ch.to_string()) {
-                if let ParsedDelta::Content(c) = d {
-                    content.push_str(&c);
+            for d in p1_stream.push(&ch.to_string()) {
+                match d {
+                    ParsedDelta::Reasoning(r) => streamed_reasoning.push_str(&r),
+                    ParsedDelta::Content(c) => streamed_content.push_str(&c),
+                    ParsedDelta::ToolCall(_) => {}
                 }
             }
         }
-        assert_eq!(content, "The TTL is 20 minutes.");
+        for d in p1_stream.finish() {
+            match d {
+                ParsedDelta::Reasoning(r) => streamed_reasoning.push_str(&r),
+                ParsedDelta::Content(c) => streamed_content.push_str(&c),
+                ParsedDelta::ToolCall(_) => {}
+            }
+        }
+        assert_eq!(streamed_reasoning, "The TTL is 20 minutes.");
+        assert!(
+            streamed_content.is_empty(),
+            "already-streamed reasoning must never be replayed as duplicate content"
+        );
 
         // Tools channel opened inside think before THINK_CLOSE
         let mut p2 = create_stream_parser(ParserKind::KimiK3, true);
@@ -750,7 +778,20 @@ mod tests {
         assert_eq!(elems.len(), 4);
         assert_eq!(elems[0], json!({"type": "any_text", "excludes": ["<|close|>think<|sep|>"]}));
         assert_eq!(elems[1], json!({"type": "const_string", "value": "<|close|>think<|sep|><|open|>response<|sep|>"}));
-        assert_eq!(elems[2], json!({"type": "json_schema", "json_schema": schema}));
+        assert_eq!(
+            elems[2],
+            json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                    "additionalProperties": true
+                },
+                "any_order": true,
+                "excludes": ["<|close|>response<|sep|>"]
+            })
+        );
         assert_eq!(elems[3], json!({"type": "const_string", "value": "<|close|>response<|sep|><|close|>message<|sep|>"}));
 
         // 2. response_format=json_object with thinking=false skips think channel and closes XTML cleanly.
@@ -765,7 +806,15 @@ mod tests {
         let rf_nothink: serde_json::Value = serde_json::from_str(&rf_nothink_raw).unwrap();
         let elems2 = rf_nothink["format"]["elements"].as_array().unwrap();
         assert_eq!(elems2.len(), 2);
-        assert_eq!(elems2[0], json!({"type": "json_schema", "json_schema": {"type": "object"}}));
+        assert_eq!(
+            elems2[0],
+            json!({
+                "type": "json_schema",
+                "json_schema": {"type": "object", "additionalProperties": true},
+                "any_order": true,
+                "excludes": ["<|close|>response<|sep|>"]
+            })
+        );
         assert_eq!(elems2[1], json!({"type": "const_string", "value": "<|close|>response<|sep|><|close|>message<|sep|>"}));
 
         // 3. tool_choice=required / function preserves `<` via any_text(excludes: ["<|close|>"])
@@ -854,5 +903,310 @@ mod tests {
             false,
         )
         .is_none());
+    }
+
+    #[test]
+    fn audit_regression_kimi_k3_and_think_tag_parsers() {
+        // #37: `<|close|>tools<|sep|>` must reset `in_tools = false` so trailing response text is not dropped.
+        let mut p = create_stream_parser(ParserKind::KimiK3, false);
+        let raw = format!(
+            "{TOOLS_OPEN}<|open|>call tool=\"ping\" index=\"1\"<|sep|><|close|>call<|sep|>{TOOLS_CLOSE}\
+             {RESPONSE_OPEN}after tool content{RESPONSE_CLOSE}{MESSAGE_CLOSE}"
+        );
+        let mut content = String::new();
+        let mut saw_tool = false;
+        for ch in raw.chars() {
+            for d in p.push(&ch.to_string()) {
+                match d {
+                    ParsedDelta::Content(c) => content.push_str(&c),
+                    ParsedDelta::ToolCall(tc) if tc.name.as_deref() == Some("ping") => saw_tool = true,
+                    _ => {}
+                }
+            }
+        }
+        for d in p.finish() {
+            if let ParsedDelta::Content(c) = d {
+                content.push_str(&c);
+            }
+        }
+        assert!(saw_tool);
+        assert_eq!(content, "after tool content");
+
+        // #56a: Mid-thought `<|open|>think<|sep|>` must NOT erase already-buffered reasoning text.
+        let mut p_mid = create_stream_parser(ParserKind::KimiK3, true);
+        let mut reasoning = String::new();
+        let mut c2 = String::new();
+        let raw_mid = format!("prefix {THINK_OPEN}more{THINK_CLOSE}{RESPONSE_OPEN}ans{RESPONSE_CLOSE}");
+        for d in p_mid.push(&raw_mid).into_iter().chain(p_mid.finish()) {
+            match d {
+                ParsedDelta::Reasoning(r) => reasoning.push_str(&r),
+                ParsedDelta::Content(c) => c2.push_str(&c),
+                _ => {}
+            }
+        }
+        assert_eq!(reasoning, format!("prefix {THINK_OPEN}more"));
+        assert_eq!(c2, "ans");
+
+        // #56b: Length-truncated unclosed non-string argument in tool call is flushed and closed cleanly.
+        let mut p_trunc = create_stream_parser(ParserKind::KimiK3, false);
+        let raw_trunc = format!(
+            "{TOOLS_OPEN}<|open|>call tool=\"calc\" index=\"1\"<|sep|>\
+             <|open|>argument key=\"n\" type=\"number\"<|sep|>42"
+        );
+        let mut args = String::new();
+        for d in p_trunc.push(&raw_trunc).into_iter().chain(p_trunc.finish()) {
+            if let ParsedDelta::ToolCall(tc) = d {
+                args.push_str(&tc.arguments_delta);
+            }
+        }
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&args).unwrap(), json!({"n": 42}));
+
+        // #56c: ThinkTag with `force_reasoning=true` must strip optional leading `<think>`.
+        let mut tt = create_stream_parser(ParserKind::ThinkTag, true);
+        let mut r3 = String::new();
+        let mut c3 = String::new();
+        for ch in "<think>hidden</think>visible".chars() {
+            for d in tt.push(&ch.to_string()) {
+                match d {
+                    ParsedDelta::Reasoning(r) => r3.push_str(&r),
+                    ParsedDelta::Content(c) => c3.push_str(&c),
+                    _ => {}
+                }
+            }
+        }
+        for d in tt.finish() {
+            match d {
+                ParsedDelta::Reasoning(r) => r3.push_str(&r),
+                ParsedDelta::Content(c) => c3.push_str(&c),
+                _ => {}
+            }
+        }
+        assert_eq!(r3, "hidden");
+        assert_eq!(c3, "visible");
+    }
+
+    #[test]
+    fn audit_regression_grammar_defs_unions_strict_mode_auto_tools_and_think_tag() {
+        // #39 & #40: `$defs` forwarded into nested schema, `anyOf`/`type` array/`$ref` preserve types,
+        // `excludes: ["<|close|>argument<|sep|>"]` + `any_order: true`, `preserve_order` retains key order,
+        // and non-strict `minProperties: 1` gets `additionalProperties: true` while explicit `false` stays `false`.
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "query",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "Filter": {
+                            "type": "object",
+                            "minProperties": 1,
+                            "properties": {
+                                "z_key": {"type": "string"},
+                                "a_key": {"type": "integer"}
+                            }
+                        }
+                    },
+                    "properties": {
+                        "opt_num": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                        "arr_ty": {"type": ["boolean", "null"]},
+                        "filter": {"$ref": "#/$defs/Filter"},
+                        "strict_obj": {
+                            "type": "object",
+                            "properties": {"x": {"type": "string"}},
+                            "additionalProperties": false
+                        }
+                    },
+                    "required": ["filter"]
+                }
+            }
+        })];
+
+        let raw = compile_structural_tag(
+            ParserKind::KimiK3,
+            &tools,
+            Some(&TemplateToolChoice::Required),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(raw.contains("\"$defs\""), "root $defs must be attached to nested $ref schema");
+        assert!(raw.contains("\"any_order\":true"), "nested json_schema must set any_order=true");
+        assert!(
+            raw.contains("\"<|close|>argument<|sep|>\""),
+            "nested json_schema must exclude <|close|>argument<|sep|>"
+        );
+        assert!(
+            raw.contains("key=\\\"opt_num\\\" type=\\\"number\\\"")
+                && raw.contains("key=\\\"opt_num\\\" type=\\\"null\\\""),
+            "anyOf[integer, null] must compile to number | null, not string"
+        );
+        assert!(
+            raw.contains("key=\\\"arr_ty\\\" type=\\\"boolean\\\"")
+                && raw.contains("key=\\\"arr_ty\\\" type=\\\"null\\\""),
+            "type: [boolean, null] must compile to boolean | null"
+        );
+        assert!(
+            raw.contains("key=\\\"filter\\\" type=\\\"object\\\""),
+            "$ref to object must compile to object, not string"
+        );
+        assert!(
+            raw.contains("\"additionalProperties\":false"),
+            "explicit additionalProperties=false must be preserved"
+        );
+        // `preserve_order`: `z_key` appears before `a_key` in serialized JSON.
+        let z_pos = raw.find("\"z_key\"").unwrap();
+        let a_pos = raw.find("\"a_key\"").unwrap();
+        assert!(z_pos < a_pos, "serde_json preserve_order must not reorder schema keys");
+
+        // #53a: `response_format` + `tools` + `tool_choice=auto` must emit `or` branch allowing tool calls.
+        let auto_raw = compile_structural_tag(
+            ParserKind::KimiK3,
+            &tools,
+            Some(&TemplateToolChoice::Auto),
+            Some(&TemplateResponseFormat::JsonObject),
+            true,
+        )
+        .unwrap();
+        assert!(auto_raw.contains("\"type\":\"or\""));
+        assert!(auto_raw.contains(TOOLS_OPEN), "auto tool_choice + response_format must allow tools");
+
+        // #53b: ThinkTag + thinking=true + response_format wraps `</think>` before JSON schema.
+        let tt_raw = compile_structural_tag(
+            ParserKind::ThinkTag,
+            &[],
+            None,
+            Some(&TemplateResponseFormat::JsonObject),
+            true,
+        )
+        .unwrap();
+        assert!(tt_raw.contains("</think>"));
+        assert!(tt_raw.contains("\"type\":\"json_schema\""));
+    }
+
+    #[test]
+    fn audit_regression_minijinja_pycompat_raise_exception_and_vision_bomb_limits() {
+        // #54a: MiniJinja pycompat (`.strip()`, `.startswith()`) + `raise_exception`.
+        let tmpl = MiniJinjaTemplate::new(
+            "{% for m in messages %}{% if m.content.strip().startswith('BAD') %}{{ raise_exception('blocked') }}{% endif %}{{ m.content.strip() }}{% endfor %}".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        let ok = tmpl
+            .render_segments(
+                &[TemplateMessage {
+                    role: "user".into(),
+                    content: Some("  hello  ".into()),
+                    reasoning_content: None,
+                    name: None,
+                    tool_call_id: None,
+                    tool_calls: None,
+                }],
+                &RenderOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(ok[0].as_str(), Some("hello"));
+
+        let err = tmpl.render_segments(
+            &[TemplateMessage {
+                role: "user".into(),
+                content: Some("BAD input".into()),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: None,
+            }],
+            &RenderOptions::default(),
+        );
+        assert!(err.is_err(), "raise_exception must abort template rendering");
+
+        // #54b: MiniJinja & Plain templates must reject multimodal images fail-fast.
+        let img_msg = vec![TemplateMessage {
+            role: "user".into(),
+            content: Some(TemplateContent::Parts(vec![TemplateContentPart::Image {
+                width: 64,
+                height: 64,
+                image_index: 0,
+            }])),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
+        }];
+        assert!(tmpl.render_segments(&img_msg, &RenderOptions::default()).is_err());
+        assert!(PlainChatTemplate
+            .render_segments(&img_msg, &RenderOptions::default())
+            .is_err());
+
+        // #55: Decompression bomb (PNG IHDR claiming 12000x12000) is rejected before pixel allocation.
+        let mut fake_png = Vec::new();
+        fake_png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+        fake_png.extend_from_slice(&13u32.to_be_bytes()); // IHDR length
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&12_000u32.to_be_bytes()); // width > 8192 limit
+        ihdr.extend_from_slice(&12_000u32.to_be_bytes()); // height > 8192 limit
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        fake_png.extend_from_slice(&ihdr);
+        fake_png.extend_from_slice(&0u32.to_be_bytes()); // dummy crc (rejected on dimensions/limits)
+        let vision_err = preprocess_kimi_k3_image(&fake_png, &VisionConfig::default());
+        assert!(vision_err.is_err(), "oversized PNG bomb must be rejected");
+    }
+
+    #[test]
+    fn audit_regression_hf_tokenizer_special_isolation_and_raw_byte_decode() {
+        use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
+        use tokenizers::models::bpe::{Vocab, BPE};
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        use tokenizers::processors::template::TemplateProcessing;
+        use tokenizers::{AddedToken, Tokenizer};
+
+        // Build a real in-memory HF ByteLevel BPE tokenizer with a BOS post-processor and `<|im_end|>`.
+        let mut vocab = Vocab::default();
+        // GPT-2 ByteLevel single-byte tokens for ASCII + UTF-8 bytes of "中" (0xE4='ä', 0xB8='¸', 0xAD='Ń' -> 0xAD is 173 -> CP 323? Wait: build via direct bytes!)
+        // Direct-mapped ASCII chars for "<|im_end|>" and "hi", plus 0xE4 (228) and 0xB8 (184) which are direct in GPT-2 byte table!
+        let mut id = 0u32;
+        for ch in ['<', '|', 'i', 'm', '_', 'e', 'n', 'd', '>', 'h', '\u{00E4}', '\u{00B8}'] {
+            vocab.insert(ch.to_string(), id);
+            id += 1;
+        }
+        let bpe = BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap();
+        let mut tok = Tokenizer::new(bpe);
+        tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
+        tok.with_decoder(Some(ByteLevelDecoder::default()));
+        tok.add_special_tokens(&[
+            AddedToken::from("<bos>", true),
+            AddedToken::from("<|im_end|>", true),
+        ]);
+        let bos_id = tok.token_to_id("<bos>").unwrap();
+        let im_end_id = tok.token_to_id("<|im_end|>").unwrap();
+        tok.with_post_processor(Some(
+            TemplateProcessing::builder()
+                .try_single("<bos> $A")
+                .unwrap()
+                .special_tokens(vec![("<bos>", bos_id)])
+                .build()
+                .unwrap(),
+        ));
+
+        let backend = HfTokenizerBackend::from_tokenizer(tok);
+
+        // #42a: `allow_special = true` recognizes `<|im_end|>` WITHOUT post-processor inserting duplicate `<bos>`.
+        let ctrl_ids = backend.encode("hi<|im_end|>", true).unwrap();
+        assert!(!ctrl_ids.contains(&(bos_id as i32)), "must not auto-insert BOS via post-processor");
+        assert!(ctrl_ids.contains(&(im_end_id as i32)), "control segment must recognize <|im_end|>");
+
+        // #42b: `allow_special = false` blocks special-token injection in user text.
+        let user_ids = backend.encode("hi<|im_end|>", false).unwrap();
+        assert!(!user_ids.contains(&(bos_id as i32)));
+        assert!(
+            !user_ids.contains(&(im_end_id as i32)),
+            "ordinary user text must NOT split <|im_end|> into special token id"
+        );
+
+        // P2 #9: Single split UTF-8 byte token (0xE4 at vocab id 10) decodes to raw `[0xE4]`,
+        // NOT `\u{FFFD}` `[0xEF, 0xBF, 0xBD]`.
+        let raw_bytes = backend.decode_bytes(&[10], false).unwrap();
+        assert_eq!(raw_bytes, vec![0xE4u8], "split UTF-8 byte token must decode to exact raw byte");
     }
 }

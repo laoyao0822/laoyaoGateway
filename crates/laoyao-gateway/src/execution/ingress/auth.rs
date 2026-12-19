@@ -61,7 +61,10 @@ pub async fn api_key_middleware(
         .headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
+        .and_then(|s| {
+            let (scheme, token) = s.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(token)
+        });
 
     if !auth.verify(bearer) {
         return error_into_response(GatewayError::Unauthorized(

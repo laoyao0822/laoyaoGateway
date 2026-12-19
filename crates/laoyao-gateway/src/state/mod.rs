@@ -271,7 +271,7 @@ impl GatewayState {
         for (variant, pool) in &snap.variants {
             let p_view = PoolLoadView::build(
                 snap.revision,
-                pool.prefills.iter().map(|i| i.runtime.as_ref()),
+                pool.prefills.iter().map(|i| (i.runtime.as_ref(), i.weight)),
                 now_mono,
                 &self.pool_thresholds,
             );
@@ -280,7 +280,7 @@ impl GatewayState {
             if !pool.decodes.is_empty() {
                 let d_view = PoolLoadView::build(
                     snap.revision,
-                    pool.decodes.iter().map(|i| i.runtime.as_ref()),
+                    pool.decodes.iter().map(|i| (i.runtime.as_ref(), i.weight)),
                     now_mono,
                     &self.pool_thresholds,
                 );
@@ -292,15 +292,17 @@ impl GatewayState {
 
     /// Reclaim retired instances, expired affinity entries, unused quotas, and unreferenced assets.
     pub fn gc_stale(&self) {
-        let snap = self.topology.snapshot();
         let now_mono = self.clock.mono_now_ms();
-        let active_instances = snap.active_instance_ids();
-        let active_variants = snap.active_variants();
-        let active_models = snap.active_models();
-        let active_assets = snap.active_asset_specs();
-
-        self.runtime.instances.retain_instances(&active_instances);
-        self.runtime.quotas.gc(&active_models, &active_variants);
+        let (active_instances, active_variants, active_assets) =
+            self.topology.with_publish_lock(|snap| {
+                let active_instances = snap.active_instance_ids();
+                let active_variants = snap.active_variants();
+                let active_models = snap.active_models();
+                let active_assets = snap.active_asset_specs();
+                self.runtime.instances.retain_instances(&active_instances);
+                self.runtime.quotas.gc(&active_models, &active_variants);
+                (active_instances, active_variants, active_assets)
+            });
         self.affinity
             .sessions
             .gc(now_mono, &active_instances, &active_variants);
